@@ -1,0 +1,530 @@
+diff --git a/build.sh b/build.sh
+index 0bfd3e5..5d1e2ae 100644
+--- a/build.sh
++++ b/build.sh
+@@ -56,7 +56,7 @@ SWIFT_OBJ=""; SWIFT_LD=""
+ if command -v swiftc >/dev/null 2>&1 || xcrun -f swiftc >/dev/null 2>&1; then
+   SWIFTC="$(xcrun -f swiftc 2>/dev/null || command -v swiftc)"; TC="$(dirname "$(dirname "$SWIFTC")")"
+   "$SWIFTC" -target arm64-apple-ios16.0 -sdk "$SDK" -O -parse-as-library -emit-object -module-name MacShimUI \
+-    -wmo "$HERE/shim/Launcher.swift" "$HERE/shim/StoresCore.swift" "$HERE/shim/StoresUI.swift" "$HERE/shim/GameCloud.swift" "$HERE/shim/SaveSlotAudit.swift" \
++    -import-objc-header "$HERE/shim/Voice.h" -wmo "$HERE/shim/Voice.swift" "$HERE/shim/Launcher.swift" "$HERE/shim/StoresCore.swift" "$HERE/shim/StoresUI.swift" "$HERE/shim/GameCloud.swift" "$HERE/shim/SaveSlotAudit.swift" \
+     "$HERE/shim/ModManager.swift" "$HERE/shim/ModManagerMore.swift" "$HERE/shim/ModManagerAudio.swift" "$HERE/shim/ModManagerUI.swift" -o "$APP/Frameworks/Launcher.o" && SWIFT_OBJ="$APP/Frameworks/Launcher.o" \
+     && SWIFT_LD="-L$SDK/usr/lib/swift -L$TC/lib/swift/iphoneos -Xlinker -rpath -Xlinker /usr/lib/swift"
+ fi
+diff --git a/shim/GameCloud.swift b/shim/GameCloud.swift
+index 8ffaaef..6ad28d7 100644
+--- a/shim/GameCloud.swift
++++ b/shim/GameCloud.swift
+@@ -254,7 +254,9 @@ enum GameCloud {
+     private static func release() { lock.withLock { busy = false } }
+ 
+     /// brings the phone and the cloud in step (sending only if `send` and the store supports it)
++    static var syncEnabled: Bool { false }
+     static func sync(_ source: CloudSource, send: Bool = true, progress: @escaping (String) -> Void = { _ in }) async throws -> Result {
++        guard syncEnabled else { throw StoreError("Cloud disabled") }
+         guard claim() else { return Result() }
+         defer { release() }
+         if GOGStore.shared.signedIn { await CDPRSignIn.give() }
+@@ -371,6 +373,7 @@ enum GameCloud {
+     /// after PLAY: every 20 s, once the saves stop changing (the game finished writing), send what's new; also when the
+     /// app goes to the background
+     static func startWatching() {
++        guard syncEnabled else { return }
+         let source = CloudSource.preferred
+         guard source.canSend, source.signedIn, timer == nil else { return }
+         var last = localSignature(); sent(last)
+diff --git a/shim/Launcher.swift b/shim/Launcher.swift
+index 1420756..cdfb422 100644
+--- a/shim/Launcher.swift
++++ b/shim/Launcher.swift
+@@ -108,7 +108,7 @@ private final class LauncherModel: ObservableObject {
+     /// runs when the start screen opens and after signing in: the phone gets what's new in the cloud (and, for GOG,
+     /// the cloud gets what's new on the phone)
+     func sync() {
+-        guard cloudOn, !syncing else { return }
++        guard GameCloud.syncEnabled, cloudOn, !syncing else { return }
+         syncing = true; cloudFailed = false
+         let s = source
+         Task { @MainActor in
+@@ -144,6 +144,7 @@ private final class LauncherModel: ObservableObject {
+     // game data version (Update Cyberpunk)
+     @Published var dataStatus = GameData.Status.unknown
+     @Published var newerVersion: String?                      // a newer Cyberpunk on GOG than this CyPort plays
++    @Published var voiceOpen = false
+     @Published var updating = false
+     @Published var askUpdate = false
+     var gameRoot: URL? { MSSwiftLauncher.gameRoot.isEmpty ? nil : URL(fileURLWithPath: MSSwiftLauncher.gameRoot, isDirectory: true) }
+@@ -202,8 +203,8 @@ private final class LauncherModel: ObservableObject {
+ 
+     var rows: [LFocus] {
+         var r: [LFocus] = [.mods, .resolution, .overlay, .smoothPacing, .gameThread, .lowLatency, .frameGen, .memoryHeadroom, .graphicsTrim, .fewerCars, .lighterTextures, .phoneRumble,
+-                           .vibration, .triggers, .kbm, .lookMode, .touchHaptics, .silentSound, .mixAudio, .sensitivity, .mouseSpeed, .restore, .cloudStore, .cloudAction]
+-        if cloudOn && !syncing { r.append(.signOut) }
++                           .vibration, .triggers, .kbm, .lookMode, .touchHaptics, .silentSound, .mixAudio, .sensitivity, .mouseSpeed, .restore]
++        if GameCloud.syncEnabled && cloudOn && !syncing { r.append(.signOut) }
+         return r + [.importSaves] + (Self.inLiveContainer ? [.shortSavePath] : []) + [.play, .update]
+     }
+     /// running inside LiveContainer (shim/SavePathPolicy.h): only then the "short save path" switch is shown
+@@ -211,7 +212,7 @@ private final class LauncherModel: ObservableObject {
+     func startPad() {
+         guard !starting else { return }
+         // the Mods screen and the update screen read the controller themselves; the Files picker is the system's
+-        pad.gate = { [weak self] in guard let s = self else { return true }; return s.showMods || s.updating || s.importing }
++        pad.gate = { [weak self] in guard let s = self else { return true }; return s.voiceOpen || s.showMods || s.updating || s.importing }
+         pad.onKey = { [weak self] k, rep in self?.key(k, rep) }
+         pad.onConnected = { [weak self] on in
+             guard let s = self else { return }
+@@ -222,6 +223,7 @@ private final class LauncherModel: ObservableObject {
+     }
+     func stopPad() { pad.stop() }
+     private func key(_ k: MSPadKey, _ rep: Bool) {
++        guard !voiceOpen else { return }
+         guard !starting else { return }
+         if signingIn { if k == .b { signedInNow() }; return }       // the sign-in sheet: B is its Cancel
+         if askRestore {
+@@ -409,6 +411,8 @@ private struct LauncherView: View {
+     }
+     @ViewBuilder private var updateSection: some View {
+         VStack(spacing: 6) {
++            Button("한국어 음성 추가 · Steam") { model.voiceOpen = true }
++                .disabled(model.gameRoot == nil || model.starting || model.syncing)
+             // the big button only when the data needs it; otherwise: a small link to the
+             // same screen (verify files, pick the game version)
+             if model.dataNeedsUpdate {
+@@ -679,41 +683,7 @@ private struct LauncherView: View {
+                     restoreButton
+ 
+                     VStack(alignment: .leading, spacing: 8) {
+-                        Label("Cloud saves", systemImage: "icloud")
+-                            .font(.subheadline.weight(.semibold))
+-                            .foregroundStyle(.white.opacity(0.7))
+-                        Picker("Store", selection: Binding(get: { model.source }, set: { model.setSource($0) })) {
+-                            ForEach(CloudSource.allCases) { Text($0.rawValue).tag($0) }
+-                        }
+-                        .pickerStyle(.segmented).frame(width: 300).disabled(model.syncing)
+-                        .padFocus(on(.cloudStore), radius: 9).id(LFocus.cloudStore)
+-                        HStack {
+-                            if model.syncing { ProgressView().controlSize(.small) }
+-                            Text(model.cloudStatus ?? (model.cloudOn ? "Signed in\(model.source.account.map { " as \($0)" } ?? "")"
+-                                                                     : "Sign in to get your \(model.source.rawValue) saves (optional)"))
+-                                .font(.caption).foregroundStyle(model.cloudFailed ? cyberRed : .white.opacity(0.75)).lineLimit(3)
+-                            Spacer()
+-                            if model.cloudOn {
+-                                Button("Sync now") { model.sync() }
+-                                    .font(.caption.weight(.semibold)).foregroundStyle(cyberYellow).disabled(model.syncing)
+-                                    .padFocus(on(.cloudAction), radius: 6, dx: 1, dy: 4)
+-                            } else {
+-                                Button("Sign in…") { model.signingIn = true }
+-                                    .font(.caption.weight(.semibold)).foregroundStyle(cyberYellow)
+-                                    .padFocus(on(.cloudAction), radius: 6, dx: 1, dy: 4)
+-                            }
+-                        }
+-                        .frame(width: 300).id(LFocus.cloudAction)
+-                        if model.cloudOn && !model.syncing {
+-                            HStack {
+-                                Text("Syncs both ways with \(model.source.rawValue) - your PC and Mac get your phone saves")
+-                                    .font(.caption2).foregroundStyle(.white.opacity(0.45))
+-                                Spacer()
+-                                Button("Sign out") { model.signOut() }.font(.caption2).foregroundStyle(.white.opacity(0.5))
+-                                    .padFocus(on(.signOut), radius: 6, dx: 1, dy: 4)
+-                            }
+-                            .frame(width: 300).id(LFocus.signOut)
+-                        }
++                        Text("Cloud 동기화 꺼짐 · 로컬 테스트")
+                         HStack(alignment: .top) {
+                             Text(model.importStatus ?? "Have saves from a Mac or PC? Copy the save folders (or a ZIP of them) to Files, then import them.")
+                                 .font(.caption2).foregroundStyle(.white.opacity(0.45))
+@@ -855,6 +825,9 @@ private struct LauncherView: View {
+             smoothPacing = false
+             UserDefaults.standard.set(true, forKey: "CyPortFGWasOn")      // the shim won't turn it off a second time at Play
+         }
++        .fullScreenCover(isPresented: $model.voiceOpen) {
++            if let root = model.gameRoot { VoiceScreen(root: root) }
++        }
+         .fullScreenCover(isPresented: $model.updating, onDismiss: { GameData.reset(); model.checkData() }) {
+             let r = model.gameRoot ?? URL(fileURLWithPath: NSTemporaryDirectory())
+             StoreView(model: StoreModel(downloadRoot: r, internalRoot: r, bookmarkKey: "", updateRoot: r))
+diff --git a/shim/StoresCore.swift b/shim/StoresCore.swift
+index a94b191..4987aa0 100644
+--- a/shim/StoresCore.swift
++++ b/shim/StoresCore.swift
+@@ -799,7 +799,7 @@ final class SteamStore: @unchecked Sendable {
+     struct Depot { let id: UInt32; let gid: UInt64; let name: String; let dlc: UInt32? }
+ 
+     /// the app's Mac depots (base game, owned DLC, English) from Steam's app info
+-    func macDepots(app: UInt32 = Game.steamApp) async throws -> (depots: [Depot], buildID: String) {
++    func macDepots(app: UInt32 = Game.steamApp, korean: Bool = false) async throws -> (depots: [Depot], buildID: String) {
+         if !loggedOn { try await logOn() }
+         var tq = PBWriter(); tq.u(2, UInt64(app))
+         let tr = try PBMessage(try await cm.call(.picsAccessTokenRequest, tq).body)
+@@ -826,7 +826,7 @@ final class SteamStore: @unchecked Sendable {
+             let os = (cfg?["oslist"]?.string ?? "").lowercased()
+             let lang = (cfg?["language"]?.string ?? "").lowercased()
+             guard os.split(separator: ",").contains("macos") else { continue }
+-            guard lang.isEmpty || lang == "english" else { continue }
++            guard (korean ? (lang == "koreana" || lang == "korean") : (lang.isEmpty || lang == "english")) else { continue }
+             guard d["depotfromapp"] == nil else { continue }
+             guard (cfg?["lowviolence"]?.string ?? "0") != "1" else { continue }
+             let pub = d["manifests"]?["public"]
+@@ -858,6 +858,79 @@ final class SteamStore: @unchecked Sendable {
+         return out.map(\.0)
+     }
+ 
++    func koreanPlan(version: Int32, ep: Bool, progress: @escaping (String) -> Void) async throws -> DLPlan {
++        let (catalog, _) = try await macDepots(korean: true)
++        let id: UInt32 = ep ? 2224076 : 2060312
++        let gid = ko_gid(version, ep ? 1 : 0)
++        let matches = catalog.filter { $0.id == id && $0.dlc == (ep ? UInt32(2138330) : nil) }
++        guard gid != 0, matches.count == 1, let item = matches.first else { throw StoreError("Mac 한국어 디포 또는 버전 확인 실패") }
++        let depots = [Depot(id: id, gid: gid, name: item.name, dlc: item.dlc)]
++        let build = String(gid)
++        let servers = try await servers()
++        storeLog("steam: \(servers.count) download servers")
++        struct ChunkRef { let depot: UInt32; let sha: Data; let crc: UInt32; let size: Int; let csize: Int }
++        var chunks: [ChunkRef] = [], index: [Data: Int] = [:], files: [DLFile] = [], keys: [UInt32: Data] = [:]
++
++        for d in depots {
++            progress("Reading Steam depot \(d.id)…")
++            var kb = PBWriter(); kb.u(1, UInt64(d.id)); kb.u(2, UInt64(Game.steamApp))
++            let kr = try PBMessage(try await cm.call(.clientGetDepotDecryptionKey, kb).body)
++            guard (kr.i32(1) ?? 2) == 1, let key = kr.data(3), key.count == 32 else {
++                storeLog("steam: depot \(d.id) not available to this account (result \(kr.i32(1) ?? 2))"); throw StoreError("Steam 소유권 확인 실패")
++            }
++            keys[d.id] = key
++            var cb = PBWriter(); cb.u(1, UInt64(Game.steamApp)); cb.u(2, UInt64(d.id)); cb.u(3, d.gid); cb.s(4, "public")
++            let code = try await cm.service("ContentServerDirectory.GetManifestRequestCode#1", cb, authed: true).u(1) ?? 0
++            var manifest: Data?
++            var last: Error = StoreError("no server")
++            for s in servers.prefix(4) {
++                do {
++                    let url = URL(string: "https://\(s.host)/depot/\(d.id)/manifest/\(d.gid)/5\(code != 0 ? "/\(code)" : "")")!
++                    manifest = try Zip.firstEntry(try await Net.request(url)); break
++                } catch { last = error }
++            }
++            guard let raw = manifest else { throw last }
++            let list = try Self.parseManifest(raw, key: key, voice: d)
++            guard list.count == 1, let file = list.first, !file.path.utf8.contains(0),
++                  ko_allowed(version, ep ? 1 : 0, 1, keys[d.id] == nil ? 0 : 1, id, gid, file.path) != 0,
++                  file.size > 0 else { throw StoreError("한국어 음성 경로 불일치") }
++            for f in list {
++                var off: UInt64 = 0
++                var parts: [DLPart] = []
++                for c in f.chunks.sorted(by: { $0.offset < $1.offset }) {
++                    guard c.offset == off, (1...8388608).contains(c.size) else { throw StoreError("Chunk range") }
++                    off += UInt64(c.size)
++                    let k: Int
++                    if let have = index[c.sha] { k = have } else {
++                        k = chunks.count; index[c.sha] = k
++                        chunks.append(ChunkRef(depot: d.id, sha: c.sha, crc: c.crc, size: c.size, csize: c.csize))
++                    }
++                    parts.append(DLPart(chunk: k, offset: 0, length: c.size))
++                }
++                guard off == UInt64(f.size) else { throw StoreError("Archive size") }
++                files.append(DLFile(path: f.path, size: f.size, parts: parts,
++                                    checks: f.chunks.map { DLCheck(offset: Int64($0.offset), size: $0.size, hash: $0.sha.hex, sha1: true) }))
++            }
++        }
++        let picked = files
++        let refs = chunks, ks = keys, hosts = servers.map(\.host)
++        let counter = Counter()
++        return DLPlan(files: picked, chunkCount: refs.count, version: "ko-\(build)", versionName: "Steam manifest \(build)", fetch: { i in
++            let c = refs[i]; var last: Error = StoreError("chunk")
++            for attempt in 0..<6 {
++                let host = hosts[(counter.next() + attempt) % hosts.count]
++                do {
++                    let enc = try await Net.request(URL(string: "https://\(host)/depot/\(c.depot)/chunk/\(c.sha.hex)")!, tries: 1)
++                    let plain = try Self.decodeChunk(enc, key: ks[c.depot]!, size: c.size)
++                    guard plain.count == c.size, Hash.sha1(plain) == c.sha, Hash.steamAdler(plain) == c.crc else { throw StoreError("chunk checksum mismatch") }
++                    return plain
++                } catch is CancellationError { throw CancellationError() } catch { last = error }
++                try await Task.sleep(nanoseconds: UInt64(attempt) * 500_000_000)
++            }
++            throw last
++        })
++    }
++
+     /// the whole download: every owned Mac depot's files, chunk by chunk
+     func plan(progress: @escaping (String) -> Void) async throws -> DLPlan {
+         let (depots, build) = try await macDepots()
+@@ -920,34 +993,45 @@ final class SteamStore: @unchecked Sendable {
+     }
+ 
+     struct MFile { let path: String; let size: Int64; let chunks: [(sha: Data, crc: UInt32, offset: UInt64, size: Int, csize: Int)] }
+-    static func parseManifest(_ d: Data, key: Data) throws -> [MFile] {
+-        var at = 0, payload: Data?, encrypted = false
++    static func parseManifest(_ d: Data, key: Data, voice: Depot? = nil) throws -> [MFile] {
++        var identified = false; var at = 0, payload: Data?, encrypted = false
+         while at + 8 <= d.count {
+             let magic = d.u32(at), n = Int(d.u32(at + 4)); at += 8
+             if magic == 0x32C415AB { break }
+             guard at + n <= d.count else { throw StoreError("Steam manifest truncated") }
+             let sec = d.subdata(in: at..<(at + n)); at += n
+-            if magic == 0x71F617D0 { payload = sec }
++            if magic == 0x71F617D0 {
++                if voice != nil && payload != nil { throw StoreError("Duplicate payload") }
++                payload = sec
++            }
++            if magic == 0x1F4812BE, let v = voice {
++                let meta = try PBMessage(sec)
++                guard !identified, meta.u(1) == UInt64(v.id), meta.u(2) == v.gid else { throw StoreError("Manifest mismatch") }
++                identified = true
++            }
+             if magic == 0x1F4812BE { encrypted = (try PBMessage(sec).u(4) ?? 0) != 0 }
+         }
+-        guard let pl = payload else { throw StoreError("Steam manifest has no file list") }
++        guard voice == nil || identified, let pl = payload else { throw StoreError("Steam manifest has no file list") }
+         var out: [MFile] = []
+         for m in try PBMessage(pl).all(1) {
+             let f = try PBMessage(m)
+             let flags = f.u(3) ?? 0
+             if flags & 64 != 0 { continue }                               // folder
+-            guard var name = f.s(1) else { continue }
++            guard var name = f.s(1) else { if voice != nil { throw StoreError("Bad path") }; continue }
+             if encrypted {
+                 guard let raw = Data(base64Encoded: name.filter { !$0.isWhitespace }) else { throw StoreError("Steam manifest: bad file name") }
+                 name = String(decoding: try AES.steamDecrypt(raw, key: key), as: UTF8.self)
+                 while name.hasSuffix("\0") { name.removeLast() }
+             }
++            if voice != nil && ((f.u(2) ?? 0) > 16_000_000_000 || !(f.data(7)?.isEmpty ?? true)) { throw StoreError("Invalid voice entry") }
+             if f.s(7).map({ !$0.isEmpty }) ?? false { continue }           // symlink
+             name = name.replacingOccurrences(of: "\\", with: "/")
+             var cs: [(Data, UInt32, UInt64, Int, Int)] = []
+             for c in f.all(6) {
+                 let cm = try PBMessage(c)
+-                guard let sha = cm.data(1), sha.count == 20 else { continue }
++                guard let sha = cm.data(1), sha.count == 20,
++                      (cm.u(2) ?? 0) <= UInt32.max, (cm.u(4) ?? 0) <= UInt32.max, (cm.u(5) ?? 0) <= UInt32.max
++                else { if voice != nil { throw StoreError("Bad chunk") }; continue }
+                 cs.append((sha, UInt32(cm.u(2) ?? 0), cm.u(3) ?? 0, Int(cm.u(4) ?? 0), Int(cm.u(5) ?? 0)))
+             }
+             out.append(MFile(path: name, size: Int64(f.u(2) ?? 0), chunks: cs))
+diff --git a/shim/Voice.h b/shim/Voice.h
+new file mode 100644
+index 0000000..7d7523f
+--- /dev/null
++++ b/shim/Voice.h
+@@ -0,0 +1,56 @@
++#pragma once
++#include <fcntl.h>
++#include <unistd.h>
++#include <sys/stat.h>
++#include <stdint.h>
++#include <string.h>
++#include <errno.h>
++#include <stdio.h>
++#define KO_FINAL "lang_ko_voice.archive"
++static inline uint64_t ko_gid(int v,int ep) {
++    switch(v) {
++    case 231: return ep ? 5075323111781204317ULL : 8947960492874992155ULL;
++    case 250: case 25: return ep ? 5322302658830012633ULL : 4049047099158507926ULL;
++    case 251: return ep ? 4329206946420030887ULL : 8194582073670772980ULL;
++    default: return 0;
++    }
++}
++static inline int ko_allowed(int v,int ep,int installed,int owned,uint32_t depot,uint64_t gid,const char *path) {
++    return installed && owned && gid && gid==ko_gid(v,ep) && depot==(ep?2224076:2060312)
++        && !strcmp(path,ep?"archive/Mac/ep1/" KO_FINAL:"archive/Mac/content/" KO_FINAL);
++}
++static inline int ko_space(int64_t freeBytes,int64_t need) {
++    return need>=0 && freeBytes>=need && freeBytes-need>=268435456;
++}
++static inline int ko_dir(const char *root,int ep) {
++    int flags=O_RDONLY|O_DIRECTORY|O_NOFOLLOW;
++    int d=open(root,flags);
++    const char *parts[]={"archive","Mac",ep?"ep1":"content"};
++    for(int i=0;i<3 && d>=0;i++) {
++        int n=openat(d,parts[i],flags); close(d); d=n;
++    }
++    return d;
++}
++static inline void ko_name(char *buf,uint64_t gid) {
++    snprintf(buf,64,".cyport-ko-%llu.part",(unsigned long long)gid);
++}
++// 0 existing final (read only), 1 partial, 2 publish, 3 discard partial.
++static inline int ko_file(int d,uint64_t gid,int op) {
++    char p[64]; ko_name(p,gid);
++    if(op==3) return unlinkat(d,p,0)==0 || errno==ENOENT ? 0:-1;
++    if(op==2) {
++        struct stat s;
++        if(fstatat(d,p,&s,AT_SYMLINK_NOFOLLOW)||!S_ISREG(s.st_mode)||s.st_nlink!=1) return -1;
++#ifdef __APPLE__
++        return renameatx_np(d,p,d,KO_FINAL,RENAME_EXCL);
++#else
++        if(linkat(d,p,d,KO_FINAL,0)) return -1;
++        return unlinkat(d,p,0);
++#endif
++    }
++    int fd=openat(d,op?p:KO_FINAL,O_NOFOLLOW|O_NONBLOCK|(op?(O_RDWR|O_CREAT):O_RDONLY),0600);
++    if(fd<0) return !op && errno==ENOENT ? -2:-1;
++    struct stat s;
++    if(fstat(fd,&s)||!S_ISREG(s.st_mode)||s.st_nlink!=1) {close(fd);return -1;}
++    return fd;
++}
+diff --git a/shim/Voice.swift b/shim/Voice.swift
+new file mode 100644
+index 0000000..126e854
+--- /dev/null
++++ b/shim/Voice.swift
+@@ -0,0 +1,162 @@
++import SwiftUI
++import Darwin
++
++enum VoiceInstall {
++    static func clear(_ root: URL) throws {
++        for ep: Int32 in [0,1] {
++            let d = ko_dir(root.path, ep)
++            if d < 0 {
++                if errno == ENOENT { continue }
++                throw StoreError("음성 폴더 접근 실패")
++            }
++            defer { close(d) }
++            for v: Int32 in [231,250,251] {
++                guard ko_file(d, ko_gid(v,ep), 3) == 0 else { throw StoreError("부분 파일 삭제 실패") }
++            }
++        }
++    }
++
++    static func check(_ root: URL) throws -> Int32 {
++        guard let expected = GameData.expected, GameData.quick(root) == .ok,
++              let v = Int32(Game.versionDigits(GameData.appVersionName)), ko_gid(v,0) != 0
++        else { throw StoreError("기존 Mac 설치와 실행 버전을 확인할 수 없습니다.") }
++        for path in GameData.versionFiles {
++            guard let f = expected.files[path], GameData.matches(root,path,checks:GameData.checks(f))
++            else { throw StoreError("설치 버전 불일치") }
++        }
++        return v
++    }
++
++    static func run(_ root: URL, _ say: @escaping (String) -> Void) async throws -> String {
++        let version = try check(root)
++        var plans: [(Int32,DLPlan)] = []
++        var note = ""
++        for ep: Int32 in [0,1] {
++            try Task.checkCancellation()
++            if ep == 1 {
++                let data = GameData.wanted(root).filter { $0.value.group == "ep1" && $0.key.hasPrefix("archive/Mac/ep1/") }
++                guard !data.isEmpty, data.allSatisfy({ p,f in
++                    let attr = try? FileManager.default.attributesOfItem(atPath: root.appendingPathComponent(p).path)
++                    return attr?[.type] as? FileAttributeType == .typeRegular && (attr?[.size] as? NSNumber)?.int64Value == f.size
++                }) else { note = " · DLC 설치 미확인으로 제외"; continue }
++            }
++            do {
++                let plan = try await SteamStore.shared.koreanPlan(version: version, ep: ep == 1, progress: say)
++                plans.append((ep,plan))
++            } catch {
++                try Task.checkCancellation()
++                if ep == 0 { throw error }
++                note = " · DLC 제외 (\(error.localizedDescription))"
++            }
++        }
++        var jobs: [(Int32,UInt64,DLPlan,FileHandle,Int)] = []
++        defer { for job in jobs { close(job.0); try? job.3.close() } }
++        var need: Int64 = 0
++        for (ep,plan) in plans {
++            let d = ko_dir(root.path,ep)
++            guard d >= 0 else { throw StoreError("Mac 음성 폴더 오류") }
++            var keep = false
++            defer { if !keep { close(d) } }
++            let gid = ko_gid(version,ep)
++            let existing = ko_file(d,gid,0)
++            let fd = existing == -2 ? ko_file(d,gid,1) : existing
++            guard fd >= 0 else { throw StoreError("안전한 파일 열기 실패") }
++            let h = FileHandle(fileDescriptor:fd,closeOnDealloc:true)
++            let f = plan.files[0]
++            let checks = f.checks.sorted { $0.offset < $1.offset }
++            say("기존 파일 검증 중…")
++            let n = try prefix(h,checks)
++            if existing >= 0 {
++                guard n == checks.count, try h.seekToEnd() == UInt64(f.size) else { throw StoreError("기존 한국어 파일 불일치 · 원본 유지") }
++                continue
++            }
++            let offset = n == checks.count ? f.size : checks[n].offset
++            try h.truncate(atOffset:UInt64(offset))
++            try h.seek(toOffset:UInt64(offset))
++            need += f.size - offset
++            jobs.append((d,gid,plan,h,n)); keep = true
++        }
++        let attrs = try FileManager.default.attributesOfFileSystem(forPath:root.path)
++        guard let free = attrs[.systemFreeSize] as? NSNumber, jobs.isEmpty || ko_space(free.int64Value,need) != 0
++        else { throw StoreError("공간 부족 · 여유분 포함 \(need/1048576+257) MiB 필요") }
++        for (_,_,plan,h,n) in jobs {
++            let f = plan.files[0], checks = f.checks.sorted { $0.offset < $1.offset }
++            for i in n..<checks.count {
++                try Task.checkCancellation()
++                let bytes = try await plan.fetch(f.parts[i].chunk)
++                try Task.checkCancellation()
++                guard bytes.count == checks[i].size, Hash.sha1(bytes).hex == checks[i].hash else { throw StoreError("SHA-1 오류") }
++                try h.write(contentsOf:bytes)
++                if i % 8 == 0 { say("\(plan.version) · \(100*i/checks.count)%") }
++            }
++            try h.synchronize()
++            say("최종 무결성 검증 중…")
++            guard try prefix(h,checks) == checks.count, try h.seekToEnd() == UInt64(f.size) else { throw StoreError("최종 검증 실패") }
++        }
++        guard try check(root) == version else { throw StoreError("버전 변경 감지") }
++        try Task.checkCancellation()
++        for (d,gid,_,_,_) in jobs {
++            guard ko_file(d,gid,2) == 0 else { throw StoreError("음성 이동 실패 · 기존 파일 유지") }
++        }
++        return "한국어 음성 확인 완료" + note
++    }
++
++    static func prefix(_ h:FileHandle,_ checks:[DLCheck]) throws -> Int {
++        try h.seek(toOffset:0)
++        for (i,c) in checks.enumerated() {
++            try Task.checkCancellation()
++            let ok = try autoreleasepool { () throws -> Bool in
++                guard let b = try h.read(upToCount:c.size), b.count == c.size else { return false }
++                return Hash.sha1(b).hex == c.hash
++            }
++            if !ok { return i }
++        }
++        return checks.count
++    }
++}
++
++struct VoiceScreen: View {
++    let root: URL
++    @Environment(\.dismiss) var dismiss
++    @State private var login = false
++    @State private var message = "기존 Mac 설치에만 추가합니다."
++    @State private var task: Task<Void,Never>?
++    @State private var discard = false
++    var body: some View {
++        VStack(spacing:18) {
++            Text("한국어 음성 · Cloud 동기화 꺼짐").bold()
++            Text(message)
++            HStack {
++                if task == nil {
++                    Button("설치 / 재개") {
++                        if !SteamStore.shared.signedIn { login = true } else { start() }
++                    }
++                    Button("부분 파일 삭제") { clear() }
++                    Button("닫기") { dismiss() }
++                } else {
++                    Button("일시정지") { task?.cancel() }
++                    Button("취소 및 정리") { discard = true; task?.cancel() }
++                }
++            }.buttonStyle(.bordered)
++        }.interactiveDismissDisabled(task != nil)
++        .sheet(isPresented:$login) { LoginSheet(store:.steam) { login = false; start() } }
++    }
++    func clear() {
++        do { try VoiceInstall.clear(root); message = "부분 파일 삭제 완료" }
++        catch { message = error.localizedDescription }
++    }
++    func start() {
++        guard task == nil else { return }
++        discard = false
++        message = "설치 버전 확인 중…"
++        task = Task { @MainActor in
++            defer { task = nil }
++            do {
++                message = try await VoiceInstall.run(root) { s in Task { @MainActor in if task != nil { message = s } } }
++            } catch {
++                if discard { clear() }
++                else { message = Task.isCancelled ? "중단됨 · 재개 가능" : error.localizedDescription }
++            }
++        }
++    }
++}
