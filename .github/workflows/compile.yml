@@ -1,0 +1,33 @@
+name: CyPort iOS voice compile
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/compile.yml']
+permissions:
+  contents: read
+concurrency: cyport-voice-compile
+jobs:
+  compile:
+    if: github.event.repository.private == false && github.run_attempt == 1
+    runs-on: macos-15
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: Thijs2004/CyPort
+          ref: refs/tags/v1.7
+          path: src
+          persist-credentials: false
+      - name: Synthetic tests and iOS launcher compilation only
+        run: |
+          set -eu
+          test "$(uname -m)" = arm64
+          cd src
+          git apply ../korean.patch
+          clang -Wall -Werror -Ishim ../test.c -o "$RUNNER_TEMP/ko-test"
+          "$RUNNER_TEMP/ko-test"
+          xcrun --sdk iphoneos swiftc -target arm64-apple-ios16.0 -sdk "$(xcrun --sdk iphoneos --show-sdk-path)" -O -parse-as-library -emit-object -module-name MacShimUI -import-objc-header shim/Voice.h -wmo shim/{Voice,Launcher,StoresCore,StoresUI,GameCloud,SaveSlotAudit,ModManager,ModManagerMore,ModManagerAudio,ModManagerUI}.swift -o "$RUNNER_TEMP/Launcher.o"
+          file "$RUNNER_TEMP/Launcher.o"
