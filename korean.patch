@@ -1,8 +1,16 @@
 diff --git a/build.sh b/build.sh
-index 0bfd3e5..5d1e2ae 100644
+index 0bfd3e5..3ae92f0 100644
 --- a/build.sh
 +++ b/build.sh
-@@ -56,7 +56,7 @@ SWIFT_OBJ=""; SWIFT_LD=""
+@@ -25,6 +25,7 @@ echo "==> output folder: $OUT"
+ [ -f "$GAME_APP/Contents/MacOS/Cyberpunk2077" ] || { echo "not found: $GAME_APP/Contents/MacOS/Cyberpunk2077"; exit 1; }
+ rm -rf "$OUT/Payload" "$OUT"/*.ipa; mkdir -p "$APP/Frameworks"   # only our own outputs are cleared
+ 
++REBUILD_SHIM=1  # Korean voice requires the patched launcher
+ if [ "${REBUILD_SHIM:-0}" = "1" ] || [ ! -f "$HERE/prebuilt/libMacShim.dylib" ]; then
+   command -v clang >/dev/null || { echo "Xcode command line tools required: xcode-select --install"; exit 1; }
+ # ---- find an iOS SDK: $SDK, Xcode, Theos, or download the standalone iPhoneOS 16.5 SDK (no Xcode needed)
+@@ -56,10 +57,11 @@ SWIFT_OBJ=""; SWIFT_LD=""
  if command -v swiftc >/dev/null 2>&1 || xcrun -f swiftc >/dev/null 2>&1; then
    SWIFTC="$(xcrun -f swiftc 2>/dev/null || command -v swiftc)"; TC="$(dirname "$(dirname "$SWIFTC")")"
    "$SWIFTC" -target arm64-apple-ios16.0 -sdk "$SDK" -O -parse-as-library -emit-object -module-name MacShimUI \
@@ -11,6 +19,10 @@ index 0bfd3e5..5d1e2ae 100644
      "$HERE/shim/ModManager.swift" "$HERE/shim/ModManagerMore.swift" "$HERE/shim/ModManagerAudio.swift" "$HERE/shim/ModManagerUI.swift" -o "$APP/Frameworks/Launcher.o" && SWIFT_OBJ="$APP/Frameworks/Launcher.o" \
      && SWIFT_LD="-L$SDK/usr/lib/swift -L$TC/lib/swift/iphoneos -Xlinker -rpath -Xlinker /usr/lib/swift"
  fi
++[ -n "$SWIFT_OBJ" ] || { echo "Korean voice launcher compilation failed"; exit 1; }
+ # the mod manager (shim/ModManager*.swift, ModManagerCore.c) unpacks zip / 7z / rar with libarchive, linked in with hidden
+ # symbols; the static libraries are in the repo (shim/third_party/libarchive/build-ios.sh rebuilds them)
+ LA="$HERE/shim/third_party/libarchive"
 diff --git a/shim/GameCloud.swift b/shim/GameCloud.swift
 index 8ffaaef..6ad28d7 100644
 --- a/shim/GameCloud.swift
