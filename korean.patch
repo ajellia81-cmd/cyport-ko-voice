@@ -24,41 +24,83 @@ index 0bfd3e5..3ae92f0 100755
  # symbols; the static libraries are in the repo (shim/third_party/libarchive/build-ios.sh rebuilds them)
  LA="$HERE/shim/third_party/libarchive"
 diff --git a/shim/GameCloud.swift b/shim/GameCloud.swift
-index 8ffaaef..6ad28d7 100644
+index 8ffaaef..373739b 100644
 --- a/shim/GameCloud.swift
 +++ b/shim/GameCloud.swift
-@@ -254,7 +254,9 @@ enum GameCloud {
+@@ -253,6 +253,11 @@ enum GameCloud {
+     private static func claim() -> Bool { lock.withLock { if busy { return false }; busy = true; return true } }
      private static func release() { lock.withLock { busy = false } }
  
++    // Steam starts read-only. Sending is a deliberate, per-launch choice.
++    private static var steamSending = false
++    static var steamUploadEnabled: Bool { lock.withLock { steamSending } }
++    static func allowSteamUpload(_ value: Bool) { lock.withLock { steamSending = value } }
++
      /// brings the phone and the cloud in step (sending only if `send` and the store supports it)
-+    static var syncEnabled: Bool { false }
      static func sync(_ source: CloudSource, send: Bool = true, progress: @escaping (String) -> Void = { _ in }) async throws -> Result {
-+        guard syncEnabled else { throw StoreError("Cloud disabled") }
          guard claim() else { return Result() }
-         defer { release() }
-         if GOGStore.shared.signedIn { await CDPRSignIn.give() }
-@@ -371,6 +373,7 @@ enum GameCloud {
-     /// after PLAY: every 20 s, once the saves stop changing (the game finished writing), send what's new; also when the
+@@ -287,7 +292,7 @@ enum GameCloud {
+         }
+         // the undone slots: the phone now has the cloud's old copies again, they go back up (not down)
+         for slot in undo where lTimes[slot] != nil { pull.removeAll { $0 == slot }; if !push.contains(slot) { push.append(slot) } }
+-        if !(send && source.canSend) { push = [] }
++        if !(send && source.canSend && (source != .steam || steamUploadEnabled)) { push = [] }
+         log("\(source.rawValue): \(cloud.count) cloud file(s); get \(pull.sorted()), send \(push.sorted())")
+ 
+         var r = Result()
+@@ -307,7 +312,7 @@ enum GameCloud {
+             state[slot] = ["c": cTimes[slot]!.timeIntervalSince1970, "l": (l ?? cTimes[slot]!).timeIntervalSince1970]
+             r.got += 1
+         }
+-        if !push.isEmpty {
++        if !push.isEmpty && (source != .steam || steamUploadEnabled) {
+             progress("Sending \(push.count) save\(push.count == 1 ? "" : "s") to \(source.rawValue)…")
+             try await source.send(push.sorted(), cloud: cloud)
+             r.sent = push.count
+@@ -372,7 +377,7 @@ enum GameCloud {
      /// app goes to the background
      static func startWatching() {
-+        guard syncEnabled else { return }
          let source = CloudSource.preferred
-         guard source.canSend, source.signedIn, timer == nil else { return }
+-        guard source.canSend, source.signedIn, timer == nil else { return }
++        guard source.canSend, source.signedIn, timer == nil, source != .steam || steamUploadEnabled else { return }
          var last = localSignature(); sent(last)
+         let t = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
+         t.schedule(deadline: .now() + 20, repeating: 20)
 diff --git a/shim/Launcher.swift b/shim/Launcher.swift
-index 1420756..cdfb422 100644
+index 1420756..35f7874 100644
 --- a/shim/Launcher.swift
 +++ b/shim/Launcher.swift
-@@ -108,7 +108,7 @@ private final class LauncherModel: ObservableObject {
-     /// runs when the start screen opens and after signing in: the phone gets what's new in the cloud (and, for GOG,
-     /// the cloud gets what's new on the phone)
-     func sync() {
--        guard cloudOn, !syncing else { return }
-+        guard GameCloud.syncEnabled, cloudOn, !syncing else { return }
-         syncing = true; cloudFailed = false
-         let s = source
+@@ -101,7 +101,16 @@ private final class LauncherModel: ObservableObject {
+     @Published var cloudFailed = false
+     @Published var syncing = false
+     @Published var signingIn = false
++    @Published private(set) var steamPulled = false
++    @Published private(set) var steamUpload = false
++    func setSteamUpload(_ enabled: Bool) {
++        guard !enabled || (source == .steam && cloudOn && steamPulled && !syncing) else { return }
++        GameCloud.allowSteamUpload(enabled)
++        steamUpload = enabled
++        if enabled { sync() }
++    }
+     func setSource(_ s: CloudSource) {
++        setSteamUpload(false); steamPulled = false
+         CloudSource.preferred = s; source = s; cloudOn = s.signedIn; cloudStatus = nil; cloudFailed = false
+         if cloudOn { sync() }
+     }
+@@ -114,6 +123,7 @@ private final class LauncherModel: ObservableObject {
          Task { @MainActor in
-@@ -144,6 +144,7 @@ private final class LauncherModel: ObservableObject {
+             do {
+                 let r = try await GameCloud.sync(s) { p in Task { @MainActor in self.cloudStatus = p } }
++                if s == .steam { steamPulled = true }
+                 cloudStatus = r.summary
+             } catch {
+                 cloudStatus = error.localizedDescription; cloudFailed = true
+@@ -140,10 +150,11 @@ private final class LauncherModel: ObservableObject {
+         }
+     }
+     func signedInNow() { signingIn = false; cloudOn = source.signedIn; if cloudOn { sync() } }
+-    func signOut() { source.signOut(); cloudOn = false; cloudStatus = nil; cloudFailed = false }
++    func signOut() { setSteamUpload(false); steamPulled = false; source.signOut(); cloudOn = false; cloudStatus = nil; cloudFailed = false }
      // game data version (Update Cyberpunk)
      @Published var dataStatus = GameData.Status.unknown
      @Published var newerVersion: String?                      // a newer Cyberpunk on GOG than this CyPort plays
@@ -66,18 +108,7 @@ index 1420756..cdfb422 100644
      @Published var updating = false
      @Published var askUpdate = false
      var gameRoot: URL? { MSSwiftLauncher.gameRoot.isEmpty ? nil : URL(fileURLWithPath: MSSwiftLauncher.gameRoot, isDirectory: true) }
-@@ -202,8 +203,8 @@ private final class LauncherModel: ObservableObject {
- 
-     var rows: [LFocus] {
-         var r: [LFocus] = [.mods, .resolution, .overlay, .smoothPacing, .gameThread, .lowLatency, .frameGen, .memoryHeadroom, .graphicsTrim, .fewerCars, .lighterTextures, .phoneRumble,
--                           .vibration, .triggers, .kbm, .lookMode, .touchHaptics, .silentSound, .mixAudio, .sensitivity, .mouseSpeed, .restore, .cloudStore, .cloudAction]
--        if cloudOn && !syncing { r.append(.signOut) }
-+                           .vibration, .triggers, .kbm, .lookMode, .touchHaptics, .silentSound, .mixAudio, .sensitivity, .mouseSpeed, .restore]
-+        if GameCloud.syncEnabled && cloudOn && !syncing { r.append(.signOut) }
-         return r + [.importSaves] + (Self.inLiveContainer ? [.shortSavePath] : []) + [.play, .update]
-     }
-     /// running inside LiveContainer (shim/SavePathPolicy.h): only then the "short save path" switch is shown
-@@ -211,7 +212,7 @@ private final class LauncherModel: ObservableObject {
+@@ -211,7 +222,7 @@ private final class LauncherModel: ObservableObject {
      func startPad() {
          guard !starting else { return }
          // the Mods screen and the update screen read the controller themselves; the Files picker is the system's
@@ -86,7 +117,7 @@ index 1420756..cdfb422 100644
          pad.onKey = { [weak self] k, rep in self?.key(k, rep) }
          pad.onConnected = { [weak self] on in
              guard let s = self else { return }
-@@ -222,6 +223,7 @@ private final class LauncherModel: ObservableObject {
+@@ -222,6 +233,7 @@ private final class LauncherModel: ObservableObject {
      }
      func stopPad() { pad.stop() }
      private func key(_ k: MSPadKey, _ rep: Bool) {
@@ -94,7 +125,7 @@ index 1420756..cdfb422 100644
          guard !starting else { return }
          if signingIn { if k == .b { signedInNow() }; return }       // the sign-in sheet: B is its Cancel
          if askRestore {
-@@ -409,6 +411,8 @@ private struct LauncherView: View {
+@@ -409,6 +421,8 @@ private struct LauncherView: View {
      }
      @ViewBuilder private var updateSection: some View {
          VStack(spacing: 6) {
@@ -103,50 +134,39 @@ index 1420756..cdfb422 100644
              // the big button only when the data needs it; otherwise: a small link to the
              // same screen (verify files, pick the game version)
              if model.dataNeedsUpdate {
-@@ -679,41 +683,7 @@ private struct LauncherView: View {
-                     restoreButton
- 
-                     VStack(alignment: .leading, spacing: 8) {
--                        Label("Cloud saves", systemImage: "icloud")
--                            .font(.subheadline.weight(.semibold))
--                            .foregroundStyle(.white.opacity(0.7))
--                        Picker("Store", selection: Binding(get: { model.source }, set: { model.setSource($0) })) {
--                            ForEach(CloudSource.allCases) { Text($0.rawValue).tag($0) }
--                        }
--                        .pickerStyle(.segmented).frame(width: 300).disabled(model.syncing)
--                        .padFocus(on(.cloudStore), radius: 9).id(LFocus.cloudStore)
--                        HStack {
--                            if model.syncing { ProgressView().controlSize(.small) }
--                            Text(model.cloudStatus ?? (model.cloudOn ? "Signed in\(model.source.account.map { " as \($0)" } ?? "")"
--                                                                     : "Sign in to get your \(model.source.rawValue) saves (optional)"))
--                                .font(.caption).foregroundStyle(model.cloudFailed ? cyberRed : .white.opacity(0.75)).lineLimit(3)
--                            Spacer()
--                            if model.cloudOn {
+@@ -694,7 +708,7 @@ private struct LauncherView: View {
+                                 .font(.caption).foregroundStyle(model.cloudFailed ? cyberRed : .white.opacity(0.75)).lineLimit(3)
+                             Spacer()
+                             if model.cloudOn {
 -                                Button("Sync now") { model.sync() }
--                                    .font(.caption.weight(.semibold)).foregroundStyle(cyberYellow).disabled(model.syncing)
--                                    .padFocus(on(.cloudAction), radius: 6, dx: 1, dy: 4)
--                            } else {
--                                Button("Sign in…") { model.signingIn = true }
--                                    .font(.caption.weight(.semibold)).foregroundStyle(cyberYellow)
--                                    .padFocus(on(.cloudAction), radius: 6, dx: 1, dy: 4)
--                            }
--                        }
--                        .frame(width: 300).id(LFocus.cloudAction)
--                        if model.cloudOn && !model.syncing {
--                            HStack {
++                                Button(model.source == .steam && !model.steamUpload ? "PC 세이브 가져오기" : "Sync now") { model.sync() }
+                                     .font(.caption.weight(.semibold)).foregroundStyle(cyberYellow).disabled(model.syncing)
+                                     .padFocus(on(.cloudAction), radius: 6, dx: 1, dy: 4)
+                             } else {
+@@ -706,7 +720,7 @@ private struct LauncherView: View {
+                         .frame(width: 300).id(LFocus.cloudAction)
+                         if model.cloudOn && !model.syncing {
+                             HStack {
 -                                Text("Syncs both ways with \(model.source.rawValue) - your PC and Mac get your phone saves")
--                                    .font(.caption2).foregroundStyle(.white.opacity(0.45))
--                                Spacer()
--                                Button("Sign out") { model.signOut() }.font(.caption2).foregroundStyle(.white.opacity(0.5))
--                                    .padFocus(on(.signOut), radius: 6, dx: 1, dy: 4)
--                            }
--                            .frame(width: 300).id(LFocus.signOut)
--                        }
-+                        Text("Cloud 동기화 꺼짐 · 로컬 테스트")
++                                Text(model.source == .steam ? (model.steamUpload ? "이번 실행 동안 Steam Cloud 양방향 동기화" : "Steam Cloud에서 가져오기만 합니다.") : "Syncs both ways with \(model.source.rawValue) - your PC and Mac get your phone saves")
+                                     .font(.caption2).foregroundStyle(.white.opacity(0.45))
+                                 Spacer()
+                                 Button("Sign out") { model.signOut() }.font(.caption2).foregroundStyle(.white.opacity(0.5))
+@@ -714,6 +728,13 @@ private struct LauncherView: View {
+                             }
+                             .frame(width: 300).id(LFocus.signOut)
+                         }
++                        if model.source == .steam && model.cloudOn {
++                            Toggle("이번 실행에서 Steam 업로드 허용", isOn: Binding(
++                                get: { model.steamUpload },
++                                set: { model.setSteamUpload($0) }))
++                                .font(.caption).frame(width: 300)
++                                .disabled(model.syncing || !model.steamPulled)
++                        }
                          HStack(alignment: .top) {
                              Text(model.importStatus ?? "Have saves from a Mac or PC? Copy the save folders (or a ZIP of them) to Files, then import them.")
                                  .font(.caption2).foregroundStyle(.white.opacity(0.45))
-@@ -855,6 +825,9 @@ private struct LauncherView: View {
+@@ -855,6 +876,9 @@ private struct LauncherView: View {
              smoothPacing = false
              UserDefaults.standard.set(true, forKey: "CyPortFGWasOn")      // the shim won't turn it off a second time at Play
          }
@@ -313,10 +333,10 @@ index a94b191..459fae5 100644
              out.append(MFile(path: name, size: Int64(f.u(2) ?? 0), chunks: cs))
 diff --git a/shim/Voice.h b/shim/Voice.h
 new file mode 100644
-index 0000000..7d7523f
+index 0000000..034517f
 --- /dev/null
 +++ b/shim/Voice.h
-@@ -0,0 +1,56 @@
+@@ -0,0 +1,67 @@
 +#pragma once
 +#include <fcntl.h>
 +#include <unistd.h>
@@ -373,12 +393,23 @@ index 0000000..7d7523f
 +    if(fstat(fd,&s)||!S_ISREG(s.st_mode)||s.st_nlink!=1) {close(fd);return -1;}
 +    return fd;
 +}
++
++// Scope is a caller-opened archive/Mac/content descriptor, never ep1.
++#define KO_EN "lang_en_voice.archive"
++static inline int ko_remove_base_english(int d) {
++    struct stat k,e;
++    if(fstatat(d,KO_FINAL,&k,AT_SYMLINK_NOFOLLOW)||!S_ISREG(k.st_mode)||k.st_nlink!=1||k.st_size<=0) return -1;
++    if(fstatat(d,KO_EN,&e,AT_SYMLINK_NOFOLLOW)) return errno==ENOENT ? 0 : -1;
++    if(!S_ISREG(e.st_mode)||e.st_nlink!=1||e.st_size<=0||
++       (e.st_dev==k.st_dev && e.st_ino==k.st_ino)) return -1;
++    return unlinkat(d,KO_EN,0)==0 ? 1 : -1;
++}
 diff --git a/shim/Voice.swift b/shim/Voice.swift
 new file mode 100644
-index 0000000..1d9fd79
+index 0000000..4d472ef
 --- /dev/null
 +++ b/shim/Voice.swift
-@@ -0,0 +1,143 @@
+@@ -0,0 +1,187 @@
 +import SwiftUI
 +import Darwin
 +
@@ -463,6 +494,30 @@ index 0000000..1d9fd79
 +        return "본편 한국어 음성 확인 완료"
 +    }
 +
++    static func trimEnglish(_ root: URL) async throws -> String {
++        let version = try check(root)
++        let plan = try await SteamStore.shared.koreanPlan(version: version, progress: { _ in })
++        guard plan.files.count == 1 else { throw StoreError("본편 음성 목록 오류") }
++        let d = ko_dir(root.path, 0)
++        guard d >= 0 else { throw StoreError("본편 음성 폴더에 접근할 수 없습니다.") }
++        defer { close(d) }
++        let fd = ko_file(d, ko_gid(version, 0), 0)
++        guard fd >= 0 else { throw StoreError("한국어 음성을 먼저 설치해 주세요.") }
++        let h = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
++        defer { try? h.close() }
++        let file = plan.files[0]
++        let checks = file.checks.sorted { $0.offset < $1.offset }
++        guard !checks.isEmpty, try prefix(h, checks) == checks.count,
++              try h.seekToEnd() == UInt64(file.size), try check(root) == version
++        else { throw StoreError("한국어 음성 검증 실패 · 영어 파일 유지") }
++        try Task.checkCancellation()
++        switch ko_remove_base_english(d) {
++        case 1: return "본편 영어 음성만 제거했습니다."
++        case 0: return "제거할 본편 영어 음성이 없습니다."
++        default: throw StoreError("영어 음성을 제거하지 못했습니다.")
++        }
++    }
++
 +    static func prefix(_ h:FileHandle,_ checks:[DLCheck]) throws -> Int {
 +        try h.seek(toOffset:0)
 +        for (i,c) in checks.enumerated() {
@@ -484,9 +539,10 @@ index 0000000..1d9fd79
 +    @State private var message = "기존 Mac 본편에만 추가합니다. 확장팩은 변경하지 않습니다."
 +    @State private var task: Task<Void,Never>?
 +    @State private var discard = false
++    @State private var confirmEnglish = false
 +    var body: some View {
 +        VStack(spacing:18) {
-+            Text("한국어 음성 · Cloud 동기화 꺼짐").bold()
++            Text("한국어 음성 · Steam").bold()
 +            Text(message)
 +            HStack {
 +                if task == nil {
@@ -494,6 +550,8 @@ index 0000000..1d9fd79
 +                        if !SteamStore.shared.signedIn { login = true } else { start() }
 +                    }
 +                    Button("부분 파일 삭제") { clear() }
++                    Button("영어 음성 제거") { confirmEnglish = true }
++                        .disabled(!SteamStore.shared.signedIn)
 +                    Button("닫기") { dismiss() }
 +                } else {
 +                    Button("일시정지") { task?.cancel() }
@@ -501,12 +559,29 @@ index 0000000..1d9fd79
 +                }
 +            }.buttonStyle(.bordered)
 +        }.interactiveDismissDisabled(task != nil)
++        .alert("본편 영어 음성을 제거할까요?", isPresented: $confirmEnglish) {
++            Button("제거", role: .destructive) { trim() }
++            Button("취소", role: .cancel) {}
++        } message: {
++            Text("게임에서 한국어 음성이 정상 재생되는지 먼저 확인해 주세요. 영어 음성만 제거하며, 자막·세이브·확장팩은 유지합니다. 게임 업데이트 시 영어 음성이 다시 설치될 수 있습니다.")
++        }
 +        .sheet(isPresented:$login) { LoginSheet(store:.steam) { login = false; start() } }
 +    }
 +    func clear() {
 +        do { try VoiceInstall.clear(root); message = "부분 파일 삭제 완료" }
 +        catch { message = error.localizedDescription }
 +    }
++    func trim() {
++        guard task == nil else { return }
++        discard = false
++        message = "한국어 음성 무결성 확인 중…"
++        task = Task { @MainActor in
++            defer { task = nil }
++            do { message = try await VoiceInstall.trimEnglish(root) }
++            catch { message = Task.isCancelled ? "중단됨" : error.localizedDescription }
++        }
++    }
++
 +    func start() {
 +        guard task == nil else { return }
 +        discard = false
