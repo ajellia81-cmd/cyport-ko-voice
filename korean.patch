@@ -1,5 +1,5 @@
 diff --git a/build.sh b/build.sh
-index 0bfd3e5..3ae92f0 100644
+index 0bfd3e5..3ae92f0 100755
 --- a/build.sh
 +++ b/build.sh
 @@ -25,6 +25,7 @@ echo "==> output folder: $OUT"
@@ -157,7 +157,7 @@ index 1420756..cdfb422 100644
              let r = model.gameRoot ?? URL(fileURLWithPath: NSTemporaryDirectory())
              StoreView(model: StoreModel(downloadRoot: r, internalRoot: r, bookmarkKey: "", updateRoot: r))
 diff --git a/shim/StoresCore.swift b/shim/StoresCore.swift
-index a94b191..4987aa0 100644
+index a94b191..459fae5 100644
 --- a/shim/StoresCore.swift
 +++ b/shim/StoresCore.swift
 @@ -799,7 +799,7 @@ final class SteamStore: @unchecked Sendable {
@@ -178,13 +178,14 @@ index a94b191..4987aa0 100644
              guard d["depotfromapp"] == nil else { continue }
              guard (cfg?["lowviolence"]?.string ?? "0") != "1" else { continue }
              let pub = d["manifests"]?["public"]
-@@ -858,6 +858,79 @@ final class SteamStore: @unchecked Sendable {
+@@ -858,6 +858,80 @@ final class SteamStore: @unchecked Sendable {
          return out.map(\.0)
      }
  
-+    func koreanPlan(version: Int32, ep: Bool, progress: @escaping (String) -> Void) async throws -> DLPlan {
++    func koreanPlan(version: Int32, progress: @escaping (String) -> Void) async throws -> DLPlan {
 +        let (catalog, _) = try await macDepots(korean: true)
-+        let id: UInt32 = ep ? 2224076 : 2060312
++        let ep = false // User-approved build: install base-game voice only.
++        let id: UInt32 = 2060312
 +        let gid = ko_gid(version, ep ? 1 : 0)
 +        let matches = catalog.filter { $0.id == id && $0.dlc == (ep ? UInt32(2138330) : nil) }
 +        guard gid != 0, matches.count == 1, let item = matches.first else { throw StoreError("Mac 한국어 디포 또는 버전 확인 실패") }
@@ -258,7 +259,7 @@ index a94b191..4987aa0 100644
      /// the whole download: every owned Mac depot's files, chunk by chunk
      func plan(progress: @escaping (String) -> Void) async throws -> DLPlan {
          let (depots, build) = try await macDepots()
-@@ -920,34 +993,45 @@ final class SteamStore: @unchecked Sendable {
+@@ -920,34 +994,45 @@ final class SteamStore: @unchecked Sendable {
      }
  
      struct MFile { let path: String; let size: Int64; let chunks: [(sha: Data, crc: UInt32, offset: UInt64, size: Int, csize: Int)] }
@@ -374,25 +375,23 @@ index 0000000..7d7523f
 +}
 diff --git a/shim/Voice.swift b/shim/Voice.swift
 new file mode 100644
-index 0000000..126e854
+index 0000000..1d9fd79
 --- /dev/null
 +++ b/shim/Voice.swift
-@@ -0,0 +1,162 @@
+@@ -0,0 +1,143 @@
 +import SwiftUI
 +import Darwin
 +
 +enum VoiceInstall {
 +    static func clear(_ root: URL) throws {
-+        for ep: Int32 in [0,1] {
-+            let d = ko_dir(root.path, ep)
-+            if d < 0 {
-+                if errno == ENOENT { continue }
-+                throw StoreError("음성 폴더 접근 실패")
-+            }
-+            defer { close(d) }
-+            for v: Int32 in [231,250,251] {
-+                guard ko_file(d, ko_gid(v,ep), 3) == 0 else { throw StoreError("부분 파일 삭제 실패") }
-+            }
++        let d = ko_dir(root.path, 0)
++        if d < 0 {
++            if errno == ENOENT { return }
++            throw StoreError("음성 폴더 접근 실패")
++        }
++        defer { close(d) }
++        for v: Int32 in [231,250,251] {
++            guard ko_file(d, ko_gid(v,0), 3) == 0 else { throw StoreError("부분 파일 삭제 실패") }
 +        }
 +    }
 +
@@ -409,26 +408,9 @@ index 0000000..126e854
 +
 +    static func run(_ root: URL, _ say: @escaping (String) -> Void) async throws -> String {
 +        let version = try check(root)
-+        var plans: [(Int32,DLPlan)] = []
-+        var note = ""
-+        for ep: Int32 in [0,1] {
-+            try Task.checkCancellation()
-+            if ep == 1 {
-+                let data = GameData.wanted(root).filter { $0.value.group == "ep1" && $0.key.hasPrefix("archive/Mac/ep1/") }
-+                guard !data.isEmpty, data.allSatisfy({ p,f in
-+                    let attr = try? FileManager.default.attributesOfItem(atPath: root.appendingPathComponent(p).path)
-+                    return attr?[.type] as? FileAttributeType == .typeRegular && (attr?[.size] as? NSNumber)?.int64Value == f.size
-+                }) else { note = " · DLC 설치 미확인으로 제외"; continue }
-+            }
-+            do {
-+                let plan = try await SteamStore.shared.koreanPlan(version: version, ep: ep == 1, progress: say)
-+                plans.append((ep,plan))
-+            } catch {
-+                try Task.checkCancellation()
-+                if ep == 0 { throw error }
-+                note = " · DLC 제외 (\(error.localizedDescription))"
-+            }
-+        }
++        try Task.checkCancellation()
++        let base = try await SteamStore.shared.koreanPlan(version: version, progress: say)
++        let plans: [(Int32,DLPlan)] = [(0,base)]
 +        var jobs: [(Int32,UInt64,DLPlan,FileHandle,Int)] = []
 +        defer { for job in jobs { close(job.0); try? job.3.close() } }
 +        var need: Int64 = 0
@@ -478,7 +460,7 @@ index 0000000..126e854
 +        for (d,gid,_,_,_) in jobs {
 +            guard ko_file(d,gid,2) == 0 else { throw StoreError("음성 이동 실패 · 기존 파일 유지") }
 +        }
-+        return "한국어 음성 확인 완료" + note
++        return "본편 한국어 음성 확인 완료"
 +    }
 +
 +    static func prefix(_ h:FileHandle,_ checks:[DLCheck]) throws -> Int {
@@ -499,7 +481,7 @@ index 0000000..126e854
 +    let root: URL
 +    @Environment(\.dismiss) var dismiss
 +    @State private var login = false
-+    @State private var message = "기존 Mac 설치에만 추가합니다."
++    @State private var message = "기존 Mac 본편에만 추가합니다. 확장팩은 변경하지 않습니다."
 +    @State private var task: Task<Void,Never>?
 +    @State private var discard = false
 +    var body: some View {
