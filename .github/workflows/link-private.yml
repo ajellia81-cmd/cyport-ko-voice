@@ -1,0 +1,59 @@
+name: Link CyPort Korean voice shim once
+on: workflow_dispatch
+permissions:
+  contents: read
+concurrency:
+  group: cyport-private-shim-v17
+  cancel-in-progress: false
+jobs:
+  link:
+    if: github.repository == 'ajellia81-cmd/cyport-ko-voice' && github.ref == 'refs/heads/main' && github.event.repository.private == false && github.run_attempt == 1
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: Thijs2004/CyPort
+          ref: 73f4ed090b033d55827fdd1aa39254bcc49cc9fa
+          path: src
+          persist-credentials: false
+      - name: Test and link only the iPhone shim
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          test "$(git -C src rev-parse HEAD)" = 73f4ed090b033d55827fdd1aa39254bcc49cc9fa
+          git -C src apply --check ../korean.patch
+          git -C src apply ../korean.patch
+          xcrun clang -Wall -Werror -Isrc/shim test.c -o "$RUNNER_TEMP/cyport-test"
+          "$RUNNER_TEMP/cyport-test"
+          mkdir "$RUNNER_TEMP/cyport-shim"
+          bash scripts/build-ko-shim.sh src "$RUNNER_TEMP/cyport-shim"
+      - name: Deliver only the shim to the private repository
+        shell: bash
+        env:
+          CYPORT_ONCE_KEY: ${{ secrets.CYPORT_ONCE_KEY }}
+        run: |
+          set -euo pipefail
+          umask 077
+          key=$(mktemp "$RUNNER_TEMP/cyport-key.XXXXXXXX")
+          known=$(mktemp "$RUNNER_TEMP/cyport-host.XXXXXXXX")
+          trap 'rm -f -- "$key" "$known"' EXIT
+          test -n "$CYPORT_ONCE_KEY"
+          printf '%s\n' "$CYPORT_ONCE_KEY" > "$key"
+          unset CYPORT_ONCE_KEY
+          ssh-keyscan -T 10 -t ed25519 github.com > "$known" 2>/dev/null
+          test "$(ssh-keygen -lf "$known" | awk '{print $2}' | sort -u)" = 'SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU'
+          export GIT_SSH_COMMAND="ssh -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$known -i $key"
+          cd "$RUNNER_TEMP/cyport-shim"
+          git init -q -b "cyport-shim-result-$GITHUB_RUN_ID"
+          git add -- libMacShim.dylib libMacShim.sha256
+          git -c user.name='CyPort Build' -c user.email='build@users.noreply.github.com' commit -qm 'Deliver only the verified CyPort Korean shim'
+          git push -q git@github.com:ajellia81-cmd/cyport-ko-private-delivery.git "HEAD:refs/heads/cyport-shim-result-$GITHUB_RUN_ID"
+          echo 'private_shim_delivery=passed'
+      - name: Clean runner scratch
+        if: always()
+        run: rm -rf -- "$RUNNER_TEMP/cyport-shim" "$RUNNER_TEMP/cyport-test"
