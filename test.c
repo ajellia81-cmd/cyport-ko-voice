@@ -32,7 +32,22 @@ int main(void) {
     char part[64];ko_name(part,g);
     assert(!symlinkat(KO_FINAL,d,part)&&ko_file(d,g,1)<0&&!ko_file(d,g,3));
     assert(!linkat(d,KO_FINAL,d,part,0)&&ko_file(d,g,1)<0&&!ko_file(d,g,3));
-    assert(!unlinkat(d,KO_FINAL,0));close(d);
+    const char *en=KO_EN;
+    const char *text="lang_en_text.archive";
+    int t=openat(d,text,O_WRONLY|O_CREAT|O_EXCL,0600); assert(t>=0); close(t);
+    assert(!symlinkat(KO_FINAL,d,en)&&ko_remove_base_english(d)<0);
+    assert(!unlinkat(d,en,0));
+    assert(!linkat(d,KO_FINAL,d,en,0)&&ko_remove_base_english(d)<0);
+    assert(!unlinkat(d,en,0));
+    int efd=openat(d,en,O_WRONLY|O_CREAT|O_EXCL,0600);
+    assert(efd>=0&&write(efd,"en",2)==2);close(efd);
+    assert(ko_remove_base_english(d)==1&&ko_remove_base_english(d)==0);
+    assert(faccessat(d,KO_FINAL,F_OK,0)==0&&faccessat(d,text,F_OK,0)==0);
+    assert(!unlinkat(d,KO_FINAL,0));
+    efd=openat(d,en,O_WRONLY|O_CREAT|O_EXCL,0600);
+    assert(efd>=0&&write(efd,"en",2)==2);close(efd);
+    assert(ko_remove_base_english(d)<0&&faccessat(d,en,F_OK,0)==0);
+    assert(!unlinkat(d,en,0)&&!unlinkat(d,text,0));close(d);
     unlink("archive/Mac/ep1");rmdir("archive/Mac/content");rmdir("archive/Mac");rmdir("archive");chdir("/");rmdir(root);
     puts("PASS: policy / version / entitlement / space / paths / reopen / publish / collision / cleanup / links");
 }
