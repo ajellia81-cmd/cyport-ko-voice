@@ -1,0 +1,66 @@
+name: Link CyPort voice update shim with encrypted return
+on: workflow_dispatch
+permissions:
+  contents: read
+concurrency:
+  group: cyport-voice-update-encrypted-once
+  cancel-in-progress: false
+jobs:
+  link:
+    if: github.repository == 'ajellia81-cmd/cyport-ko-voice' && github.ref == 'refs/heads/main' && github.event.repository.private == false && github.run_attempt == 1
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: Thijs2004/CyPort
+          ref: 73f4ed090b033d55827fdd1aa39254bcc49cc9fa
+          path: src
+          persist-credentials: false
+      - name: Test and link the iPhone shim without game data or secrets
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          test "$(uname -m)" = arm64
+          test "$(git -C src rev-parse HEAD)" = 73f4ed090b033d55827fdd1aa39254bcc49cc9fa
+          git -C src apply --check ../korean.patch
+          git -C src apply ../korean.patch
+          xcrun clang -Wall -Werror -Isrc/shim test.c -o "$RUNNER_TEMP/cyport-test"
+          "$RUNNER_TEMP/cyport-test"
+          mkdir "$RUNNER_TEMP/cyport-shim"
+          bash scripts/build-ko-shim.sh src "$RUNNER_TEMP/cyport-shim"
+      - name: Encrypt only the shim and verify the return envelope
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          cert="$GITHUB_WORKSPACE/shim-return-cert.pem"
+          test "$(shasum -a 256 "$cert" | cut -d' ' -f1)" = 6f37b026ecfa01ebbfab422df1ec989018d5cc3b9b69306d5e4ca097e78a6726
+          ssl=/opt/homebrew/opt/openssl@3/bin/openssl
+          test -x "$ssl"
+          cd "$RUNNER_TEMP/cyport-shim"
+          test -f libMacShim.dylib && test ! -L libMacShim.dylib
+          test -f libMacShim.sha256 && test ! -L libMacShim.sha256
+          shasum -a 256 -c libMacShim.sha256
+          test "$(stat -f '%z' libMacShim.dylib)" -le 20000000
+          "$ssl" cms -encrypt -binary -aes-256-gcm -in libMacShim.dylib -outform DER -out "$RUNNER_TEMP/cyport-shim.cms" -recip "$cert" -keyopt rsa_padding_mode:oaep -keyopt rsa_oaep_md:sha256
+          "$ssl" cms -cmsout -inform DER -in "$RUNNER_TEMP/cyport-shim.cms" -print > "$RUNNER_TEMP/cyport-envelope"
+          grep -q aes-256-gcm "$RUNNER_TEMP/cyport-envelope"
+          grep -q rsaesOaep "$RUNNER_TEMP/cyport-envelope"
+          rm -rf -- "$RUNNER_TEMP/cyport-shim" "$RUNNER_TEMP/cyport-test" "$RUNNER_TEMP/cyport-envelope"
+          shasum -a 256 "$RUNNER_TEMP/cyport-shim.cms"
+      - name: Deliver ciphertext only
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: cyport-voice-update-encrypted
+          path: ${{ runner.temp }}/cyport-shim.cms
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+      - name: Clean runner scratch
+        if: always()
+        run: rm -rf -- "$RUNNER_TEMP/cyport-shim" "$RUNNER_TEMP/cyport-test" "$RUNNER_TEMP/cyport-envelope" "$RUNNER_TEMP/cyport-shim.cms"
