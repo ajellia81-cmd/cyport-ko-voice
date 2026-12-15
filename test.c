@@ -2,6 +2,17 @@
 #include <assert.h>
 #include <stdlib.h>
 int main(void) {
+    const char *en_path = "archive/Mac/content/lang_en_voice.archive";
+    assert(ko_skip_base_english(1, en_path) && !ko_skip_base_english(0, en_path));
+    assert(ko_skip_base_english(1, "archive/MAC/Content/LANG_EN_VOICE.ARCHIVE"));
+    assert(!ko_skip_base_english(1, "archive/Mac/content/lang_en_text.archive"));
+    assert(!ko_skip_base_english(1, "archive/Mac/content/lang_ko_voice.archive"));
+    assert(!ko_skip_base_english(1, "archive/Mac/ep1/lang_en_voice.archive"));
+    assert(!ko_skip_base_english(1, "r6/cache/tweakdb.bin"));
+    assert(!ko_skip_base_english(1, "archive/Mac/content/lang_en_voice.archive.bak"));
+    assert(ko_english_preference(-1, 1, 0) && !ko_english_preference(-1, 1, 1));
+    assert(!ko_english_preference(-1, 0, 0) && !ko_english_preference(0, 1, 0));
+    assert(ko_english_preference(1, 1, 1));
     char root[]="/tmp/cyko-XXXXXX";
     assert(mkdtemp(root) && chdir(root)==0);
     assert(ko_dir(".",0)<0);

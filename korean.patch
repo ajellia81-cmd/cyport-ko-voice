@@ -177,7 +177,7 @@ index 1420756..35f7874 100644
              let r = model.gameRoot ?? URL(fileURLWithPath: NSTemporaryDirectory())
              StoreView(model: StoreModel(downloadRoot: r, internalRoot: r, bookmarkKey: "", updateRoot: r))
 diff --git a/shim/StoresCore.swift b/shim/StoresCore.swift
-index a94b191..6db044f 100644
+index a94b191..4b7a180 100644
 --- a/shim/StoresCore.swift
 +++ b/shim/StoresCore.swift
 @@ -799,7 +799,7 @@ final class SteamStore: @unchecked Sendable {
@@ -359,27 +359,92 @@ index a94b191..6db044f 100644
                  cs.append((sha, UInt32(cm.u(2) ?? 0), cm.u(3) ?? 0, Int(cm.u(4) ?? 0), Int(cm.u(5) ?? 0)))
              }
              out.append(MFile(path: name, size: Int64(f.u(2) ?? 0), chunks: cs))
+@@ -1425,10 +1537,12 @@ enum GameData {
+     private static func exists(_ root: URL, _ p: String) -> Bool { FileManager.default.fileExists(atPath: root.appendingPathComponent(p).path) }
+ 
+     /// the files this folder should have: the base game, the voice languages it has, Phantom Liberty if it's there
+-    static func wanted(_ root: URL) -> [String: Entry] {
++    static func wanted(_ root: URL, koreanOnly: Bool? = nil) -> [String: Entry] {
+         guard let e = expected else { return [:] }
++        let skipEnglish = koreanOnly ?? (VoicePreference.skipEnglish(root, expected: e) && VoicePreference.matchingKorean(root, expected: e))
+         let ep1 = e.files.keys.contains { $0.hasPrefix("archive/Mac/ep1/") } && exists(root, "archive/Mac/ep1")
+         return e.files.filter { p, f in
++            if VoicePreference.excludes(p, koreanOnly: skipEnglish) { return false }
+             if f.group == "base" { return true }
+             if f.group == "ep1" { return ep1 }
+             return exists(root, p) && (!f.group.hasPrefix("ep1:") || ep1)          // a voice language that's installed
+@@ -1519,8 +1633,9 @@ enum GameData {
+ 
+     /// full check before an update: every file the store offers that this folder wants, content included (files
+     /// checked before are skipped). Returns the paths that need downloading.
+-    static func needed(_ root: URL, offered: [DLFile], progress: @escaping (String) -> Void) async -> Set<String> {
+-        let w = wanted(root); var cache = loadCache(root)
++    static func needed(_ root: URL, offered: [DLFile], koreanOnly: Bool? = nil,
++                       progress: @escaping (String) -> Void) async -> Set<String> {
++        let w = wanted(root, koreanOnly: koreanOnly); var cache = loadCache(root)
+         let byPath = Dictionary(offered.map { ($0.path, $0) }, uniquingKeysWith: { a, _ in a })
+         var need = Set<String>(), toHash: [(String, [DLCheck])] = []
+         for p in w.keys {
+@@ -1564,12 +1679,18 @@ enum GameData {
+         }
+     }
+     /// a store's plan cut down to the files this folder needs. Throws when the store offers another game version.
+-    static func updatePlan(_ p: DLPlan, root: URL, progress: @escaping (String) -> Void) async throws -> DLPlan {
++    static func updatePlan(_ p: DLPlan, root: URL, koreanOnly: Bool,
++                           progress: @escaping (String) -> Void) async throws -> DLPlan {
+         guard expected != nil else { throw StoreError("This CyPort build doesn't know its game data (no CyPortData.json).") }
+         try checkVersion(p)
+-        let offered = Dictionary(p.files.map { ($0.path, $0) }, uniquingKeysWith: { a, _ in a })
+-        let need = await needed(root, offered: p.files, progress: progress)
+-        var q = p; q.files = p.files.filter { need.contains($0.path) }
++        // Never fall back to a large English download without consent.
++        if koreanOnly && !VoicePreference.matchingKorean(root, expected: expected) {
++            throw StoreError("선택한 버전과 맞는 본편 한국어 음성이 없습니다. 기존 버전을 유지하거나 한국어 전용 선택을 해제해 주세요.")
++        }
++        let files = p.files.filter { !VoicePreference.excludes($0.path, koreanOnly: koreanOnly) }
++        let offered = Dictionary(files.map { ($0.path, $0) }, uniquingKeysWith: { a, _ in a })
++        let need = await needed(root, offered: files, koreanOnly: koreanOnly, progress: progress)
++        var q = p; q.files = files.filter { need.contains($0.path) }
+         let missing = need.filter { offered[$0] == nil }
+         if !missing.isEmpty { storeLog("update: \(missing.count) needed files not offered by this store (e.g. \(missing.first!))") }
+         return q
 diff --git a/shim/StoresUI.swift b/shim/StoresUI.swift
-index cd8ca96..6169d66 100644
+index cd8ca96..a9ee557 100644
 --- a/shim/StoresUI.swift
 +++ b/shim/StoresUI.swift
-@@ -46,6 +46,7 @@ final class StoreModel: ObservableObject {
+@@ -46,6 +46,9 @@ final class StoreModel: ObservableObject {
      @Published var gogBuilds: [GOGStore.Build] = []
      @Published var gogBuild: GOGStore.Build?
      @Published var destination: Destination = .phone
 +    @Published var koreanOnlyFresh = false
++    @Published var koreanOnlyUpdate = false
++    private var preparedKoreanOnly = false
      @Published var plan: DLPlan?
      @Published var progress: Downloader.Progress?
      @Published var needBytes: Int64 = 0
-@@ -68,6 +69,7 @@ final class StoreModel: ObservableObject {
+@@ -54,7 +57,10 @@ final class StoreModel: ObservableObject {
+ 
+     init(downloadRoot: URL, internalRoot: URL, bookmarkKey: String, updateRoot: URL? = nil) {
+         self.downloadRoot = downloadRoot; self.internalRoot = internalRoot; self.bookmarkKey = bookmarkKey; self.updateRoot = updateRoot
+-        if updateRoot != nil { return }
++        if let root = updateRoot {
++            koreanOnlyUpdate = VoicePreference.skipEnglish(root, expected: GameData.expected)
++            return
++        }
+         // a download into a folder that didn't finish: offer to continue there
+         if let bm = UserDefaults.standard.data(forKey: "CyPortDownloadFolder") {
+             var stale = false
+@@ -68,6 +74,9 @@ final class StoreModel: ObservableObject {
      var resuming: Bool { FileManager.default.fileExists(atPath: gameFolder.appendingPathComponent(".cyport-download.json").path) }
  
      func prepare(_ s: StoreKind) {
 +        let koreanOnly = s == .steam && updateRoot == nil && koreanOnlyFresh
++        let skipEnglishUpdate = updateRoot != nil && koreanOnlyUpdate
++        preparedKoreanOnly = koreanOnly || skipEnglishUpdate
          store = s; plan = nil
          phase = .preparing("Checking your \(s.rawValue) library…")
          task = Task {
-@@ -75,7 +77,10 @@ final class StoreModel: ObservableObject {
+@@ -75,7 +84,10 @@ final class StoreModel: ObservableObject {
                  let say: (String) -> Void = { m in Task { @MainActor in self.phase = .preparing(m) } }
                  let p: DLPlan
                  switch s {
@@ -391,7 +456,27 @@ index cd8ca96..6169d66 100644
                  case .gog:
                      if gogBuilds.isEmpty { gogBuilds = try await GOGStore.shared.builds() }
                      // the very build of the app's game program - again each time, since the Update screen can switch version
-@@ -248,6 +253,12 @@ struct StoreView: View {
+@@ -89,7 +101,10 @@ final class StoreModel: ObservableObject {
+                 var q = p
+                 if updateRoot == nil, s != .gog { try GameData.checkVersion(p) }   // GOG: the build is picked (and named) on screen
+                 if let root = updateRoot {
+-                    q = try await GameData.updatePlan(p, root: root, progress: say)
++                    q = try await GameData.updatePlan(p, root: root, koreanOnly: skipEnglishUpdate, progress: say)
++                    // Save only an accepted plan. The same choice is used even if a
++                    // download pauses, the app reopens, or no files need updating.
++                    try VoicePreference.set(root, koreanOnly: skipEnglishUpdate)
+                     if q.files.isEmpty {
+                         GameData.markVerified(root, [])
+                         phase = .done("Your game data already is Cyberpunk \(GameData.appVersionName), the version this CyPort plays. Nothing to download.")
+@@ -146,6 +161,7 @@ final class StoreModel: ObservableObject {
+             storeLog("update installed (\(plan?.files.count ?? 0) files)")
+             return
+         }
++        if preparedKoreanOnly { try VoicePreference.set(dest, koreanOnly: true) }
+         switch destination {
+         case .phone:
+             if fm.fileExists(atPath: internalRoot.path) { try fm.removeItem(at: internalRoot) }
+@@ -248,6 +264,17 @@ struct StoreView: View {
                  Text("Updating to Cyberpunk \(sel.name). Use the store you're signed in to: Steam and GOG both work, only the files that changed are downloaded.")
                      .font(.subheadline.bold()).foregroundColor(.yellow)
              }
@@ -400,25 +485,40 @@ index cd8ca96..6169d66 100644
 +                    .foregroundColor(.white)
 +                Text("영어 음성 파일은 다운로드하지 않습니다. 자막과 확장팩은 변경하지 않습니다.")
 +                    .font(.caption).foregroundColor(.gray)
++            } else {
++                Toggle("업데이트에서 본편 영어 음성 받지 않기", isOn: $model.koreanOnlyUpdate)
++                    .foregroundColor(.white)
++                Text("이 게임 폴더의 설정으로 저장합니다. 이미 설치된 영어 음성은 자동으로 지우지 않으며 자막과 확장팩은 그대로 둡니다.")
++                    .font(.caption).foregroundColor(.gray)
 +            }
              // the stores you're signed in to first: that's the account the update comes from
              ForEach(StoreKind.allCases.sorted { $0.signedIn && !$1.signedIn }) { s in
                  HStack {
 diff --git a/shim/Voice.h b/shim/Voice.h
 new file mode 100644
-index 0000000..034517f
+index 0000000..3e48b2d
 --- /dev/null
 +++ b/shim/Voice.h
-@@ -0,0 +1,67 @@
+@@ -0,0 +1,76 @@
 +#pragma once
 +#include <fcntl.h>
 +#include <unistd.h>
 +#include <sys/stat.h>
 +#include <stdint.h>
 +#include <string.h>
++#include <strings.h>
 +#include <errno.h>
 +#include <stdio.h>
 +#define KO_FINAL "lang_ko_voice.archive"
++#define KO_EN "lang_en_voice.archive"
++static inline int ko_skip_base_english(int koreanOnly, const char *path) {
++    return koreanOnly && path && strcasecmp(path, "archive/Mac/content/" KO_EN)==0;
++}
++// -1 no explicit choice, 0 keep English, 1 skip English; legacy migration
++// requires both absence of English and a complete matching Korean archive.
++static inline int ko_english_preference(int saved, int koreanReady, int englishPresent) {
++    return saved >= 0 ? saved == 1 : koreanReady && !englishPresent;
++}
 +static inline uint64_t ko_gid(int v,int ep) {
 +    switch(v) {
 +    case 231: return ep ? 5075323111781204317ULL : 8947960492874992155ULL;
@@ -468,7 +568,6 @@ index 0000000..034517f
 +}
 +
 +// Scope is a caller-opened archive/Mac/content descriptor, never ep1.
-+#define KO_EN "lang_en_voice.archive"
 +static inline int ko_remove_base_english(int d) {
 +    struct stat k,e;
 +    if(fstatat(d,KO_FINAL,&k,AT_SYMLINK_NOFOLLOW)||!S_ISREG(k.st_mode)||k.st_nlink!=1||k.st_size<=0) return -1;
@@ -479,12 +578,60 @@ index 0000000..034517f
 +}
 diff --git a/shim/Voice.swift b/shim/Voice.swift
 new file mode 100644
-index 0000000..4d472ef
+index 0000000..a0bbd5c
 --- /dev/null
 +++ b/shim/Voice.swift
-@@ -0,0 +1,187 @@
+@@ -0,0 +1,236 @@
 +import SwiftUI
 +import Darwin
++
++// Keep the preference beside the game, not in the app container. It
++// survives LiveContainer app replacement and stays with the selected folder.
++enum VoicePreference {
++    static let baseEnglish = "archive/Mac/content/lang_en_voice.archive"
++    static let baseKorean = "archive/Mac/content/lang_ko_voice.archive"
++
++    private static func url(_ root: URL) -> URL {
++        root.appendingPathComponent(".cyport-base-voice-choice")
++    }
++
++    static func set(_ root: URL, koreanOnly: Bool) throws {
++        let choice = koreanOnly ? "korean-only-v1" : "keep-english-v1"
++        try Data(choice.utf8).write(to: url(root), options: .atomic)
++    }
++
++    private static func saved(_ root: URL) -> Int32 {
++        let path = url(root)
++        guard let attrs = try? FileManager.default.attributesOfItem(atPath: path.path),
++              attrs[.type] as? FileAttributeType == .typeRegular,
++              let bytes = attrs[.size] as? NSNumber, bytes.intValue <= 32,
++              let s = try? String(contentsOf: path, encoding: .utf8) else { return -1 }
++        switch s {
++        case "korean-only-v1": return 1
++        case "keep-english-v1": return 0
++        default: return -1
++        }
++    }
++
++    static func matchingKorean(_ root: URL, expected: GameData.Expected?) -> Bool {
++        guard let entry = expected?.files[baseKorean], entry.size > 0 else { return false }
++        let file = root.appendingPathComponent(baseKorean)
++        guard let props = try? FileManager.default.attributesOfItem(atPath: file.path),
++              props[.type] as? FileAttributeType == .typeRegular,
++              let bytes = props[.size] as? NSNumber else { return false }
++        return bytes.int64Value == entry.size
++    }
++
++    static func skipEnglish(_ root: URL, expected: GameData.Expected?) -> Bool {
++        let englishPresent = FileManager.default.fileExists(atPath: root.appendingPathComponent(baseEnglish).path)
++        return ko_english_preference(saved(root), matchingKorean(root, expected: expected) ? 1 : 0,
++                                     englishPresent ? 1 : 0) != 0
++    }
++
++    static func excludes(_ path: String, koreanOnly: Bool) -> Bool {
++        ko_skip_base_english(koreanOnly ? 1 : 0, path) != 0
++    }
++}
 +
 +enum VoiceInstall {
 +    static func clear(_ root: URL) throws {
@@ -500,7 +647,7 @@ index 0000000..4d472ef
 +    }
 +
 +    static func check(_ root: URL) throws -> Int32 {
-+        guard let expected = GameData.expected, GameData.quick(root) == .ok,
++        guard let expected = GameData.expected, !GameData.isWindowsCopy(root),
 +              let v = Int32(Game.versionDigits(GameData.appVersionName)), ko_gid(v,0) != 0
 +        else { throw StoreError("기존 Mac 설치와 실행 버전을 확인할 수 없습니다.") }
 +        for path in GameData.versionFiles {
@@ -585,8 +732,9 @@ index 0000000..4d472ef
 +        else { throw StoreError("한국어 음성 검증 실패 · 영어 파일 유지") }
 +        try Task.checkCancellation()
 +        switch ko_remove_base_english(d) {
-+        case 1: return "본편 영어 음성만 제거했습니다."
-+        case 0: return "제거할 본편 영어 음성이 없습니다."
++        case 1, 0:
++            try VoicePreference.set(root, koreanOnly: true)
++            return "본편 영어 음성은 다음 업데이트에서도 받지 않습니다."
 +        default: throw StoreError("영어 음성을 제거하지 못했습니다.")
 +        }
 +    }
@@ -636,7 +784,7 @@ index 0000000..4d472ef
 +            Button("제거", role: .destructive) { trim() }
 +            Button("취소", role: .cancel) {}
 +        } message: {
-+            Text("게임에서 한국어 음성이 정상 재생되는지 먼저 확인해 주세요. 영어 음성만 제거하며, 자막·세이브·확장팩은 유지합니다. 게임 업데이트 시 영어 음성이 다시 설치될 수 있습니다.")
++            Text("게임에서 한국어 음성이 정상 재생되는지 먼저 확인해 주세요. 영어 음성만 제거하며, 자막·세이브·확장팩은 유지합니다. 이후 업데이트에서도 본편 영어 음성을 받지 않도록 설정합니다.")
 +        }
 +        .sheet(isPresented:$login) { LoginSheet(store:.steam) { login = false; start() } }
 +    }
