@@ -177,7 +177,7 @@ index 1420756..35f7874 100644
              let r = model.gameRoot ?? URL(fileURLWithPath: NSTemporaryDirectory())
              StoreView(model: StoreModel(downloadRoot: r, internalRoot: r, bookmarkKey: "", updateRoot: r))
 diff --git a/shim/StoresCore.swift b/shim/StoresCore.swift
-index a94b191..4b7a180 100644
+index a94b191..cafbc98 100644
 --- a/shim/StoresCore.swift
 +++ b/shim/StoresCore.swift
 @@ -799,7 +799,7 @@ final class SteamStore: @unchecked Sendable {
@@ -359,70 +359,144 @@ index a94b191..4b7a180 100644
                  cs.append((sha, UInt32(cm.u(2) ?? 0), cm.u(3) ?? 0, Int(cm.u(4) ?? 0), Int(cm.u(5) ?? 0)))
              }
              out.append(MFile(path: name, size: Int64(f.u(2) ?? 0), chunks: cs))
-@@ -1425,10 +1537,12 @@ enum GameData {
+@@ -1425,15 +1537,52 @@ enum GameData {
      private static func exists(_ root: URL, _ p: String) -> Bool { FileManager.default.fileExists(atPath: root.appendingPathComponent(p).path) }
  
      /// the files this folder should have: the base game, the voice languages it has, Phantom Liberty if it's there
 -    static func wanted(_ root: URL) -> [String: Entry] {
-+    static func wanted(_ root: URL, koreanOnly: Bool? = nil) -> [String: Entry] {
++    static func wanted(_ root: URL, koreanOnly: Bool? = nil,
++                       storeOmissions: Set<String>? = nil) -> [String: Entry] {
          guard let e = expected else { return [:] }
 +        let skipEnglish = koreanOnly ?? (VoicePreference.skipEnglish(root, expected: e) && VoicePreference.matchingKorean(root, expected: e))
++        let omissions = storeOmissions ?? cachedStoreOmissions(root, version: e.version)
          let ep1 = e.files.keys.contains { $0.hasPrefix("archive/Mac/ep1/") } && exists(root, "archive/Mac/ep1")
          return e.files.filter { p, f in
 +            if VoicePreference.excludes(p, koreanOnly: skipEnglish) { return false }
++            if omissions.contains(p), ko_is_gog_publishing_metadata(p) != 0 { return false }
              if f.group == "base" { return true }
              if f.group == "ep1" { return ep1 }
              return exists(root, p) && (!f.group.hasPrefix("ep1:") || ep1)          // a voice language that's installed
-@@ -1519,8 +1633,9 @@ enum GameData {
+         }
+     }
++    // Never whitelist arbitrary missing files or trust a different build's record.
++    // The allowlist applies only to publishing metadata, not scripts, data or shaders.
++    private struct StoreOmissions: Codable {
++        let version: String
++        let store: String
++        let paths: Set<String>
++    }
++
++    private static func storeOmissionsURL(_ root: URL) -> URL {
++        root.appendingPathComponent(".cyport-store-omissions.json")
++    }
++
++    private static func cachedStoreOmissions(_ root: URL, version: String) -> Set<String> {
++        let url = storeOmissionsURL(root)
++        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
++              attrs[.type] as? FileAttributeType == .typeRegular,
++              let size = attrs[.size] as? NSNumber, size.intValue <= 4096,
++              let bytes = try? Data(contentsOf: url),
++              let record = try? JSONDecoder().decode(StoreOmissions.self, from: bytes),
++              record.store == "Steam", record.version == version else { return [] }
++        return Set(record.paths.filter { ko_is_gog_publishing_metadata($0) != 0 })
++    }
++
++    static func recordStoreOmissions(_ root: URL, steam: Bool, paths: Set<String>) throws {
++        guard let e = expected else { return }
++        let record = StoreOmissions(version: e.version, store: steam ? "Steam" : "",
++                                    paths: Set(paths.filter { ko_is_gog_publishing_metadata($0) != 0 }))
++        let url = storeOmissionsURL(root)
++        if record.paths.isEmpty && !FileManager.default.fileExists(atPath: url.path) { return }
++        try JSONEncoder().encode(record).write(to: url, options: .atomic)
++    }
++
+     /// a Windows copy (Steam / GOG / Epic for PC): its data is a different build and lacks the Mac shaders
+     static func isWindowsCopy(_ root: URL) -> Bool { exists(root, "archive/pc") && !exists(root, "archive/Mac") }
+ 
+@@ -1519,8 +1668,10 @@ enum GameData {
  
      /// full check before an update: every file the store offers that this folder wants, content included (files
      /// checked before are skipped). Returns the paths that need downloading.
 -    static func needed(_ root: URL, offered: [DLFile], progress: @escaping (String) -> Void) async -> Set<String> {
 -        let w = wanted(root); var cache = loadCache(root)
 +    static func needed(_ root: URL, offered: [DLFile], koreanOnly: Bool? = nil,
++                       storeOmissions: Set<String>? = nil,
 +                       progress: @escaping (String) -> Void) async -> Set<String> {
-+        let w = wanted(root, koreanOnly: koreanOnly); var cache = loadCache(root)
++        let w = wanted(root, koreanOnly: koreanOnly, storeOmissions: storeOmissions); var cache = loadCache(root)
          let byPath = Dictionary(offered.map { ($0.path, $0) }, uniquingKeysWith: { a, _ in a })
          var need = Set<String>(), toHash: [(String, [DLCheck])] = []
          for p in w.keys {
-@@ -1564,12 +1679,18 @@ enum GameData {
+@@ -1564,14 +1715,45 @@ enum GameData {
          }
      }
      /// a store's plan cut down to the files this folder needs. Throws when the store offers another game version.
 -    static func updatePlan(_ p: DLPlan, root: URL, progress: @escaping (String) -> Void) async throws -> DLPlan {
-+    static func updatePlan(_ p: DLPlan, root: URL, koreanOnly: Bool,
-+                           progress: @escaping (String) -> Void) async throws -> DLPlan {
-         guard expected != nil else { throw StoreError("This CyPort build doesn't know its game data (no CyPortData.json).") }
-         try checkVersion(p)
+-        guard expected != nil else { throw StoreError("This CyPort build doesn't know its game data (no CyPortData.json).") }
+-        try checkVersion(p)
 -        let offered = Dictionary(p.files.map { ($0.path, $0) }, uniquingKeysWith: { a, _ in a })
 -        let need = await needed(root, offered: p.files, progress: progress)
 -        var q = p; q.files = p.files.filter { need.contains($0.path) }
+-        let missing = need.filter { offered[$0] == nil }
+-        if !missing.isEmpty { storeLog("update: \(missing.count) needed files not offered by this store (e.g. \(missing.first!))") }
+-        return q
++    static func updatePlan(_ p: DLPlan, root: URL, koreanOnly: Bool, steam: Bool,
++                           progress: @escaping (String) -> Void) async throws -> (DLPlan, Set<String>) {
++        guard let expected else { throw StoreError("This CyPort build doesn't know its game data (no CyPortData.json).") }
++        // Match store paths to the app’s canonical paths without accepting aliases
++        // or arbitrary paths from the manifest; GameFiles.pick already filters them.
++        let canonical = Dictionary(expected.files.keys.sorted().map { ($0.lowercased(), $0) },
++                                   uniquingKeysWith: { first, _ in first })
++        var normalized = p
++        normalized.files = p.files.map { file in
++            var f = file
++            if let path = canonical[f.path.lowercased()] { f.path = path }
++            return f
++        }
++        try checkVersion(normalized)
 +        // Never fall back to a large English download without consent.
 +        if koreanOnly && !VoicePreference.matchingKorean(root, expected: expected) {
 +            throw StoreError("선택한 버전과 맞는 본편 한국어 음성이 없습니다. 기존 버전을 유지하거나 한국어 전용 선택을 해제해 주세요.")
 +        }
-+        let files = p.files.filter { !VoicePreference.excludes($0.path, koreanOnly: koreanOnly) }
-+        let offered = Dictionary(files.map { ($0.path, $0) }, uniquingKeysWith: { a, _ in a })
-+        let need = await needed(root, offered: files, koreanOnly: koreanOnly, progress: progress)
++        let files = normalized.files.filter { !VoicePreference.excludes($0.path, koreanOnly: koreanOnly) }
++        let offered = Set(files.map { $0.path.lowercased() })
++        // Apply any exception only after both core version files are offered.
++        let steamMatchedCore = steam && versionFiles.allSatisfy { offered.contains($0.lowercased()) }
++        let record: Set<String> = steamMatchedCore ? Set(expected.files.keys.filter {
++            ko_is_gog_publishing_metadata($0) != 0 && !offered.contains($0.lowercased())
++        }) : []
++        let expectedFiles = Self.wanted(root, koreanOnly: koreanOnly, storeOmissions: record)
++        let cached = loadCache(root)
++        // Do not say "already up to date" when a genuinely required file is
++        // absent and the store can't supply it. Prefer a useful exact error.
++        if let unavailable = expectedFiles.sorted(by: { $0.key < $1.key }).first(where: { p, f in
++            if offered.contains(p.lowercased()) { return false }
++            if !steamMatchedCore && steam && Self.versionFiles.contains(p) { return true }
++            let u = fileURL(root, p)
++            return cached[p] != stamp(root, p) && size(u) != f.size
++        })?.key {
++            throw StoreError("이 스토어에서 필요한 파일을 받을 수 없습니다: \(unavailable)")
++        }
++        let need = await needed(root, offered: files, koreanOnly: koreanOnly, storeOmissions: record, progress: progress)
 +        var q = p; q.files = files.filter { need.contains($0.path) }
-         let missing = need.filter { offered[$0] == nil }
-         if !missing.isEmpty { storeLog("update: \(missing.count) needed files not offered by this store (e.g. \(missing.first!))") }
-         return q
++        return (q, record)
+     }
+ }
 diff --git a/shim/StoresUI.swift b/shim/StoresUI.swift
-index cd8ca96..a9ee557 100644
+index cd8ca96..8a14310 100644
 --- a/shim/StoresUI.swift
 +++ b/shim/StoresUI.swift
-@@ -46,6 +46,9 @@ final class StoreModel: ObservableObject {
+@@ -46,6 +46,10 @@ final class StoreModel: ObservableObject {
      @Published var gogBuilds: [GOGStore.Build] = []
      @Published var gogBuild: GOGStore.Build?
      @Published var destination: Destination = .phone
 +    @Published var koreanOnlyFresh = false
 +    @Published var koreanOnlyUpdate = false
 +    private var preparedKoreanOnly = false
++    private var preparedOmissions: Set<String> = []
      @Published var plan: DLPlan?
      @Published var progress: Downloader.Progress?
      @Published var needBytes: Int64 = 0
-@@ -54,7 +57,10 @@ final class StoreModel: ObservableObject {
+@@ -54,7 +58,10 @@ final class StoreModel: ObservableObject {
  
      init(downloadRoot: URL, internalRoot: URL, bookmarkKey: String, updateRoot: URL? = nil) {
          self.downloadRoot = downloadRoot; self.internalRoot = internalRoot; self.bookmarkKey = bookmarkKey; self.updateRoot = updateRoot
@@ -434,17 +508,18 @@ index cd8ca96..a9ee557 100644
          // a download into a folder that didn't finish: offer to continue there
          if let bm = UserDefaults.standard.data(forKey: "CyPortDownloadFolder") {
              var stale = false
-@@ -68,6 +74,9 @@ final class StoreModel: ObservableObject {
+@@ -68,6 +75,10 @@ final class StoreModel: ObservableObject {
      var resuming: Bool { FileManager.default.fileExists(atPath: gameFolder.appendingPathComponent(".cyport-download.json").path) }
  
      func prepare(_ s: StoreKind) {
 +        let koreanOnly = s == .steam && updateRoot == nil && koreanOnlyFresh
 +        let skipEnglishUpdate = updateRoot != nil && koreanOnlyUpdate
 +        preparedKoreanOnly = koreanOnly || skipEnglishUpdate
++        preparedOmissions = []
          store = s; plan = nil
          phase = .preparing("Checking your \(s.rawValue) library…")
          task = Task {
-@@ -75,7 +84,10 @@ final class StoreModel: ObservableObject {
+@@ -75,7 +86,10 @@ final class StoreModel: ObservableObject {
                  let say: (String) -> Void = { m in Task { @MainActor in self.phase = .preparing(m) } }
                  let p: DLPlan
                  switch s {
@@ -456,19 +531,29 @@ index cd8ca96..a9ee557 100644
                  case .gog:
                      if gogBuilds.isEmpty { gogBuilds = try await GOGStore.shared.builds() }
                      // the very build of the app's game program - again each time, since the Update screen can switch version
-@@ -89,7 +101,10 @@ final class StoreModel: ObservableObject {
+@@ -89,9 +103,15 @@ final class StoreModel: ObservableObject {
                  var q = p
                  if updateRoot == nil, s != .gog { try GameData.checkVersion(p) }   // GOG: the build is picked (and named) on screen
                  if let root = updateRoot {
 -                    q = try await GameData.updatePlan(p, root: root, progress: say)
-+                    q = try await GameData.updatePlan(p, root: root, koreanOnly: skipEnglishUpdate, progress: say)
++                    let result = try await GameData.updatePlan(p, root: root, koreanOnly: skipEnglishUpdate,
++                                                               steam: s == .steam, progress: say)
++                    (q, preparedOmissions) = result
 +                    // Save only an accepted plan. The same choice is used even if a
 +                    // download pauses, the app reopens, or no files need updating.
 +                    try VoicePreference.set(root, koreanOnly: skipEnglishUpdate)
                      if q.files.isEmpty {
                          GameData.markVerified(root, [])
++                        try GameData.recordStoreOmissions(root, steam: s == .steam, paths: preparedOmissions)
                          phase = .done("Your game data already is Cyberpunk \(GameData.appVersionName), the version this CyPort plays. Nothing to download.")
-@@ -146,6 +161,7 @@ final class StoreModel: ObservableObject {
+                         return
+                     }
+@@ -142,10 +162,12 @@ final class StoreModel: ObservableObject {
+         let fm = FileManager.default
+         if let root = updateRoot {
+             GameData.markVerified(root, plan?.files.map(\.path) ?? [])
++            try GameData.recordStoreOmissions(root, steam: store == .steam, paths: preparedOmissions)
+             phase = .done("Cyberpunk is updated to \(GameData.appVersionName). Close the app and open it again to play.")
              storeLog("update installed (\(plan?.files.count ?? 0) files)")
              return
          }
@@ -476,7 +561,7 @@ index cd8ca96..a9ee557 100644
          switch destination {
          case .phone:
              if fm.fileExists(atPath: internalRoot.path) { try fm.removeItem(at: internalRoot) }
-@@ -248,6 +264,17 @@ struct StoreView: View {
+@@ -248,6 +270,17 @@ struct StoreView: View {
                  Text("Updating to Cyberpunk \(sel.name). Use the store you're signed in to: Steam and GOG both work, only the files that changed are downloaded.")
                      .font(.subheadline.bold()).foregroundColor(.yellow)
              }
@@ -496,10 +581,10 @@ index cd8ca96..a9ee557 100644
                  HStack {
 diff --git a/shim/Voice.h b/shim/Voice.h
 new file mode 100644
-index 0000000..3e48b2d
+index 0000000..7c4cf04
 --- /dev/null
 +++ b/shim/Voice.h
-@@ -0,0 +1,76 @@
+@@ -0,0 +1,80 @@
 +#pragma once
 +#include <fcntl.h>
 +#include <unistd.h>
@@ -513,6 +598,10 @@ index 0000000..3e48b2d
 +#define KO_EN "lang_en_voice.archive"
 +static inline int ko_skip_base_english(int koreanOnly, const char *path) {
 +    return koreanOnly && path && strcasecmp(path, "archive/Mac/content/" KO_EN)==0;
++}
++// Only the explicitly known GOG publishing metadata, never shared game data.
++static inline int ko_is_gog_publishing_metadata(const char *path) {
++    return path && strcasecmp(path, "r6/publishing/mac/gog/additional-content/addonDescriptions.xml")==0;
 +}
 +// -1 no explicit choice, 0 keep English, 1 skip English; legacy migration
 +// requires both absence of English and a complete matching Korean archive.

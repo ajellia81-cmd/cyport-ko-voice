@@ -2,6 +2,14 @@
 #include <assert.h>
 #include <stdlib.h>
 int main(void) {
+    assert(ko_is_gog_publishing_metadata("r6/publishing/mac/gog/additional-content/addonDescriptions.xml"));
+    assert(ko_is_gog_publishing_metadata("R6/publishing/mac/GOG/additional-content/addondescriptions.xml"));
+    assert(!ko_is_gog_publishing_metadata("r6/publishing/mac/steam/additional-content/addonDescriptions.xml"));
+    assert(!ko_is_gog_publishing_metadata("r6/cache/final.redscripts"));
+    assert(!ko_is_gog_publishing_metadata("r6/cache/tweakdb.bin"));
+    assert(!ko_is_gog_publishing_metadata("archive/Mac/content/ep1.addcont_keystone"));
+    assert(!ko_is_gog_publishing_metadata("engine/staticshadermsl.metallib"));
+    assert(!ko_is_gog_publishing_metadata("r6/publishing/mac/gog/additional-content/addonDescriptions.xml.bak"));
     const char *en_path = "archive/Mac/content/lang_en_voice.archive";
     assert(ko_skip_base_english(1, en_path) && !ko_skip_base_english(0, en_path));
     assert(ko_skip_base_english(1, "archive/MAC/Content/LANG_EN_VOICE.ARCHIVE"));

@@ -39,7 +39,7 @@ jobs:
           set -euo pipefail
           umask 077
           cert="$GITHUB_WORKSPACE/shim-return-cert.pem"
-          test "$(shasum -a 256 "$cert" | cut -d' ' -f1)" = 6f37b026ecfa01ebbfab422df1ec989018d5cc3b9b69306d5e4ca097e78a6726
+          test "$(shasum -a 256 "$cert" | cut -d' ' -f1)" = f0d8f3ad90b74f6a86225e127aa55a19baf63b24dd97301ee722a8f8edf52220
           ssl=/opt/homebrew/opt/openssl@3/bin/openssl
           test -x "$ssl"
           cd "$RUNNER_TEMP/cyport-shim"
